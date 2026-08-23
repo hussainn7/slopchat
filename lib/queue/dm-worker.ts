@@ -1367,6 +1367,11 @@ export function createDMWorker(): Worker<DmQueueJob> {
     {
       connection: getRedisConnection(),
       concurrency: 5,
+      // Optimize for Upstash (pay-per-request):
+      // drainDelay (seconds) dictates how long the worker blocks waiting for a job.
+      // stalledInterval (ms) dictates how often it runs the stalled-job check script.
+      drainDelay: 60,
+      stalledInterval: 300_000,
       settings: {
         backoffStrategy: (attemptsMade: number) =>
           BACKOFF_DELAYS[Math.min(attemptsMade - 1, BACKOFF_DELAYS.length - 1)],
