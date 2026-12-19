@@ -3,6 +3,7 @@ import { createDMWorker } from "@/lib/queue/dm-worker";
 import { recordWorkerHeartbeat } from "@/lib/ops/worker-health";
 import { reconcileComments } from "@/lib/polling/comment-reconciler";
 import { drainPendingWebhooks } from "@/lib/polling/pending-webhook-drain";
+import { rescueRateLimitedDms } from "@/lib/polling/rate-limit-rescue";
 import os from "node:os";
 import http from "node:http";
 
@@ -68,6 +69,21 @@ async function drainPending() {
   }
 }
 
+const RESCUE_INTERVAL_MS = 10 * 60_000;
+
+// Re-queue DMs that older code dropped on a rate limit, so they still send.
+async function rescue() {
+  try {
+    const rescued = await rescueRateLimitedDms();
+    if (rescued > 0) {
+      console.log(`[DM Worker] Re-queued ${rescued} rate-limited comment DM(s)`);
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.error("[DM Worker] Rate-limit rescue failed:", message);
+  }
+}
+
 // Kick off one sweep shortly after boot, then on a fixed interval.
 setTimeout(() => void poll(), 10_000);
 const pollTimer = setInterval(() => void poll(), POLL_INTERVAL_MS);
@@ -76,11 +92,15 @@ const pollTimer = setInterval(() => void poll(), POLL_INTERVAL_MS);
 setTimeout(() => void drainPending(), 5_000);
 const drainTimer = setInterval(() => void drainPending(), PENDING_DRAIN_INTERVAL_MS);
 
+setTimeout(() => void rescue(), 20_000);
+const rescueTimer = setInterval(() => void rescue(), RESCUE_INTERVAL_MS);
+
 async function shutdown(signal: string) {
   console.log(`[DM Worker] ${signal} received, closing worker`);
   clearInterval(heartbeatTimer);
   clearInterval(pollTimer);
   clearInterval(drainTimer);
+  clearInterval(rescueTimer);
   server.close();
   await worker.close();
   process.exit(0);

@@ -7,10 +7,11 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { mockGet, mockEval, mockDel } = vi.hoisted(() => ({
+const { mockGet, mockEval, mockDel, mockPttl } = vi.hoisted(() => ({
   mockGet: vi.fn(),
   mockEval: vi.fn(),
   mockDel: vi.fn(),
+  mockPttl: vi.fn(),
 }));
 
 vi.mock("ioredis", () => {
@@ -20,6 +21,7 @@ vi.mock("ioredis", () => {
     this.get = mockGet;
     this.eval = mockEval;
     this.del = mockDel;
+    this.pttl = mockPttl;
     return this;
   });
   return { default: MockRedis };
@@ -31,7 +33,14 @@ import {
   checkRateLimit,
   incrementDMCounter,
   reserveDMSlot,
+  releaseDMSlot,
+  getAccountCooldownMs,
+  setAccountCooldown,
   RATE_LIMIT_MAX,
+  DEFAULT_COOLDOWN_MS,
+  SEND_INTERVAL_MS,
+  scheduleSendSlot,
+  getBacklogMs,
 } from "../lib/utils/rate-limiter";
 
 beforeEach(() => {
@@ -102,25 +111,64 @@ describe("reserveDMSlot", () => {
     expect(result.remainingDMs).toBe(139);
   });
 
-  it("should recommend requeue when the atomic reserve is denied", async () => {
-    mockEval.mockResolvedValue([0, RATE_LIMIT_MAX, 0]);
+  it("should requeue until the window resets when denied", async () => {
+    mockEval.mockResolvedValue([0, RATE_LIMIT_MAX, 0, 1_200_000]);
 
-    const result = await reserveDMSlot("account_123", 0);
+    const result = await reserveDMSlot("account_123");
 
     expect(result.allowed).toBe(false);
     expect(result.reserved).toBe(false);
     expect(result.shouldRequeue).toBe(true);
     expect(result.shouldSkip).toBe(false);
+    expect(result.requeueDelayMs).toBe(1_201_000);
   });
 
-  it("should skip after max requeue attempts", async () => {
-    mockEval.mockResolvedValue(["0", String(RATE_LIMIT_MAX), "0"]);
+  it("should never give up (no skip after N requeues)", async () => {
+    mockEval.mockResolvedValue(["0", String(RATE_LIMIT_MAX), "0", "60000"]);
 
-    const result = await reserveDMSlot("account_123", 3);
+    const result = await reserveDMSlot("account_123");
 
     expect(result.allowed).toBe(false);
-    expect(result.shouldRequeue).toBe(false);
-    expect(result.shouldSkip).toBe(true);
+    expect(result.shouldRequeue).toBe(true);
+    expect(result.shouldSkip).toBe(false);
+  });
+});
+
+describe("account cooldown", () => {
+  it("reports the remaining cooldown", async () => {
+    mockPttl.mockResolvedValue(90_000);
+    expect(await getAccountCooldownMs("account_123")).toBe(90_000);
+    expect(mockPttl).toHaveBeenCalledWith("rate:{account_123}:cooldown");
+  });
+
+  it("reports 0 when not paused", async () => {
+    mockPttl.mockResolvedValue(-2);
+    expect(await getAccountCooldownMs("account_123")).toBe(0);
+  });
+
+  it("defaults to the full cooldown when Meta gives no wait time", async () => {
+    mockEval.mockResolvedValue(DEFAULT_COOLDOWN_MS);
+    await setAccountCooldown("account_123");
+    expect(mockEval).toHaveBeenCalledWith(
+      expect.any(String),
+      3,
+      "rate:{account_123}:cooldown",
+      "rate:{account_123}:next",
+      "rate:{account_123}:shift",
+      DEFAULT_COOLDOWN_MS,
+      expect.any(Number),
+      expect.any(Number)
+    );
+  });
+
+  it("releases a slot on the account's hourly key", async () => {
+    mockEval.mockResolvedValue(10);
+    await releaseDMSlot("account_123");
+    expect(mockEval).toHaveBeenCalledWith(
+      expect.any(String),
+      1,
+      "rate:dm:account_123"
+    );
   });
 });
 
@@ -132,5 +180,35 @@ describe("incrementDMCounter", () => {
 
     expect(mockEval).toHaveBeenCalled();
     expect(count).toBe(51);
+  });
+});
+
+describe("send schedule", () => {
+  it("paces sends under the hourly cap", () => {
+    expect(SEND_INTERVAL_MS * RATE_LIMIT_MAX).toBeGreaterThan(3_600_000);
+  });
+
+  it("returns the delay until the booked slot", async () => {
+    const now = Date.now();
+    mockEval.mockResolvedValue(String(now + 60_000));
+    const delay = await scheduleSendSlot("account_123", 0);
+    expect(delay).toBeGreaterThan(55_000);
+    expect(delay).toBeLessThanOrEqual(60_000);
+    expect(mockEval).toHaveBeenCalledWith(
+      expect.any(String),
+      1,
+      "rate:{account_123}:next",
+      expect.any(Number),
+      0,
+      SEND_INTERVAL_MS,
+      expect.any(Number)
+    );
+  });
+
+  it("reports no backlog when nothing is booked ahead", async () => {
+    mockGet.mockResolvedValue(null);
+    expect(await getBacklogMs("account_123")).toBe(0);
+    mockGet.mockResolvedValue(String(Date.now() + 30_000));
+    expect(await getBacklogMs("account_123")).toBeGreaterThan(25_000);
   });
 });

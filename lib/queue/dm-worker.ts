@@ -10,6 +10,7 @@ import {
   type ProcessMessageJob,
   type ProcessPostbackJob,
   type ProcessFollowUpJob,
+  type DeferrableJob,
 } from "./client";
 import { prisma } from "@/lib/db/client";
 import {
@@ -27,12 +28,23 @@ import {
 } from "@/lib/meta/client";
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
-import { reserveDMSlot } from "@/lib/utils/rate-limiter";
+import {
+  getAccountCooldownMs,
+  getBacklogMs,
+  getScheduleShiftMs,
+  releaseDMSlot,
+  reserveDMSlot,
+  reserveNoticeSlot,
+  scheduleSendSlot,
+  setAccountCooldown,
+  withJitter,
+} from "@/lib/utils/rate-limiter";
 import {
   releaseWorkspaceDMReservation,
   reserveWorkspaceDMSend,
 } from "@/lib/billing/usage";
 import { recordWorkerAlert } from "@/lib/ops/worker-health";
+import { buildQueueNotice, queueNoticeEnabled } from "./queue-notice";
 import {
   buildTrackedUrl,
   renderMessageWithTracking,
@@ -40,6 +52,188 @@ import {
 } from "@/lib/tracking/message";
 
 const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
+
+// Instagram accepts a private reply up to 7 days after the comment. Rate-limited
+// comment DMs keep waiting for the next reset until just before that deadline.
+export const PRIVATE_REPLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000 - 2 * 60 * 60 * 1000;
+// Button taps, follow-ups and DM replies ride the 24-hour messaging window.
+const MESSAGING_WINDOW_MS = 23 * 60 * 60 * 1000;
+
+function resumeLabel(delayMs: number): string {
+  return `${new Date(Date.now() + delayMs).toISOString().slice(11, 16)} UTC`;
+}
+
+function firstSeenAt(job: Job<DmQueueJob>): number {
+  return job.data.firstSeenAt ?? job.timestamp;
+}
+
+/**
+ * Re-add a job to run after `delayMs`. A fresh job id is needed: the current
+ * job's id is still taken (it is active), and BullMQ ignores duplicate ids.
+ */
+async function deferJob(
+  job: Job<DmQueueJob>,
+  delayMs: number,
+  extra: Partial<DeferrableJob> = {}
+): Promise<void> {
+  const data = {
+    ...job.data,
+    ...extra,
+    firstSeenAt: firstSeenAt(job),
+    deferrals: (job.data.deferrals ?? 0) + 1,
+    ...("commentId" in job.data
+      ? { requeueAttempt: (job.data.requeueAttempt ?? 0) + 1 }
+      : {}),
+  } as DmQueueJob;
+  const baseId = String(job.id ?? job.name).replace(/_d\d+$/, "");
+  await getDMQueue().add(job.name, data, {
+    delay: delayMs,
+    jobId: `${baseId}_d${Date.now()}`,
+  });
+}
+
+/**
+ * Hold a comment DM until the account can send again instead of dropping it.
+ * The log stays PENDING with the expected send time, unless Instagram's
+ * private-reply window will have closed by then.
+ */
+async function deferCommentForRateLimit(
+  job: Job<ProcessCommentJob>,
+  automationId: string,
+  commentId: string,
+  delayMs: number,
+  reason: string,
+  // False when the DM already went out and only the public reply is pending:
+  // keep the SENT status, just come back later for the reply.
+  dmPending: boolean = true,
+  extra: Partial<DeferrableJob> = {}
+): Promise<boolean> {
+  const where = { automationId_commentId: { automationId, commentId } };
+  if (!dmPending) {
+    if (Date.now() + delayMs - firstSeenAt(job) <= PRIVATE_REPLY_WINDOW_MS) {
+      await deferJob(job, delayMs, extra);
+      return true;
+    }
+    return false;
+  }
+  if (Date.now() + delayMs - firstSeenAt(job) > PRIVATE_REPLY_WINDOW_MS) {
+    await prisma.dmLog.update({
+      where,
+      data: {
+        status: "FAILED",
+        errorMessage: `${reason}; Instagram's 7-day private reply window closed before the limit reset`,
+      },
+    });
+    return false;
+  }
+  await prisma.dmLog.update({
+    where,
+    data: {
+      status: "PENDING",
+      errorMessage: `${reason}; queued to send around ${resumeLabel(delayMs)}`,
+    },
+  });
+  await deferJob(job, delayMs, extra);
+  console.log(
+    `[DM Worker] Deferred comment ${commentId} by ${Math.round(delayMs / 60_000)}m (${reason})`
+  );
+  return true;
+}
+
+/**
+ * Book this comment the account's next free send time (never before
+ * `minStartMs`) and wait for it. Bookings are FIFO and paced under the hourly
+ * cap, so each waiting DM wakes once, in order, instead of every waiting DM
+ * waking at each reset and fighting over the slots.
+ */
+async function queueCommentForSlot(
+  job: Job<ProcessCommentJob>,
+  automationId: string,
+  commentId: string,
+  minStartMs: number,
+  reason: string,
+  dmPending: boolean = true
+): Promise<number | null> {
+  const account = job.data.instagramAccountId;
+  const [delayMs, shift] = await Promise.all([
+    scheduleSendSlot(account, minStartMs),
+    getScheduleShiftMs(account),
+  ]);
+  const deferred = await deferCommentForRateLimit(job, automationId, commentId, delayMs, reason, dmPending, {
+    slotAt: Date.now() + delayMs,
+    shiftSeen: shift,
+  });
+  // null = not queued (Instagram's reply window would close first).
+  return deferred ? delayMs : null;
+}
+
+/**
+ * Tell a commenter publicly that their DM is queued behind Instagram's limit.
+ * It doubles as the comment's public reply (publicReplySentAt), so a campaign
+ * with public replies on doesn't spend a second call on it later. Best-effort:
+ * capped per hour, skipped when the comment already has a reply, and never
+ * blocks the DM.
+ */
+async function postQueuedNotice(
+  accessToken: string,
+  instagramAccountId: string,
+  automationId: string,
+  commentId: string,
+  delayMs: number,
+  alreadyReplied: boolean
+): Promise<void> {
+  if (alreadyReplied || !queueNoticeEnabled()) return;
+  try {
+    if (!(await reserveNoticeSlot(instagramAccountId))) return;
+    await sendCommentReply(accessToken, commentId, buildQueueNotice(delayMs));
+    await prisma.dmLog.update({
+      where: { automationId_commentId: { automationId, commentId } },
+      data: { publicReplySentAt: new Date(), publicReplyError: null },
+    });
+  } catch (error) {
+    // Throttled here too: pause the account; queued DMs slide back with it.
+    if (error instanceof RateLimitError) {
+      await pauseAccount(instagramAccountId, error).catch(() => {});
+    }
+    console.log("[DM Worker] Queued notice not posted:", formatError(error));
+  }
+}
+
+/**
+ * This comment's send was throttled by Meta mid-flight. A DM that already had
+ * a booked time slides back by the pause (like everyone queued behind it);
+ * a fresh one books the first time after the pause.
+ */
+async function requeueAfterPause(
+  job: Job<ProcessCommentJob>,
+  automationId: string,
+  commentId: string,
+  pauseMs: number,
+  reason: string,
+  dmPending: boolean = true
+): Promise<void> {
+  if (job.data.slotAt === undefined) {
+    await queueCommentForSlot(job, automationId, commentId, Date.now() + pauseMs, reason, dmPending);
+    return;
+  }
+  const shift = await getScheduleShiftMs(job.data.instagramAccountId);
+  await deferCommentForRateLimit(job, automationId, commentId, pauseMs, reason, dmPending, {
+    slotAt: Date.now() + pauseMs,
+    shiftSeen: shift,
+  });
+}
+
+/** Meta throttled us: pause the whole account, return the wait (ms). */
+async function pauseAccount(
+  instagramAccountId: string,
+  error: RateLimitError
+): Promise<number> {
+  const ms = await setAccountCooldown(instagramAccountId, error.retryAfterMs);
+  console.warn(
+    `[DM Worker] Instagram rate limit (${error.code}) on ${instagramAccountId}; pausing ${Math.round(ms / 60_000)}m`
+  );
+  return ms;
+}
 
 function formatError(error: unknown): string {
   if (error instanceof MetaApiError) {
@@ -288,7 +482,6 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     commenterName,
     mediaId,
   } = job.data;
-  const requeueAttempt = job.data.requeueAttempt ?? 0;
 
   // Never DM yourself — webhook/poll can still surface the account's own comments.
   if (commenterId === instagramAccountId) {
@@ -468,6 +661,66 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       });
     }
 
+    // A DM waiting in line keeps its place: if the account was paused after
+    // it booked its time, it slides back by the pause like everyone else.
+    if (job.data.slotAt !== undefined) {
+      const shift = await getScheduleShiftMs(instagramAccountId);
+      const owedMs = shift - (job.data.shiftSeen ?? 0);
+      if (owedMs > 0) {
+        await deferCommentForRateLimit(
+          job,
+          automation.id,
+          commentId,
+          owedMs,
+          "Instagram rate limit",
+          needsDm,
+          { slotAt: Date.now() + owedMs, shiftSeen: shift }
+        );
+        return;
+      }
+    }
+
+    // Account paused after Meta throttled it: wait out the cooldown rather than
+    // spend more calls (which would extend the throttle).
+    const cooldownMs = await getAccountCooldownMs(instagramAccountId);
+    if (cooldownMs > 0) {
+      await queueCommentForSlot(
+        job,
+        automation.id,
+        commentId,
+        Date.now() + cooldownMs,
+        "Instagram rate limit",
+        needsDm
+      );
+      return;
+    }
+
+    // Others are already waiting: join the back of the line, don't cut in.
+    if (job.data.slotAt === undefined) {
+      const backlogMs = await getBacklogMs(instagramAccountId);
+      if (backlogMs > 0) {
+        const delayMs = await queueCommentForSlot(
+          job,
+          automation.id,
+          commentId,
+          0,
+          "High volume, waiting in line",
+          needsDm
+        );
+        if (needsDm && delayMs !== null) {
+          await postQueuedNotice(
+            accessToken,
+            instagramAccountId,
+            automation.id,
+            commentId,
+            delayMs,
+            Boolean(existingLog?.publicReplySentAt)
+          );
+        }
+        return;
+      }
+    }
+
     // Public reply leg — decoupled from the DM and posted first so a DM failure
     // (e.g. a non-follower whose messaging is restricted) never suppresses it.
     // Idempotent across retries via publicReplySentAt.
@@ -509,6 +762,18 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             data: { publicReplyError: formatError(error) },
           })
           .catch(() => {});
+        if (error instanceof RateLimitError) {
+          const ms = await pauseAccount(instagramAccountId, error);
+          await requeueAfterPause(
+            job,
+            automation.id,
+            commentId,
+            ms,
+            `Instagram rate limit (${error.code})`,
+            needsDm
+          );
+          return;
+        }
       }
     }
 
@@ -565,7 +830,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     let rateLimit;
     try {
-      rateLimit = await reserveDMSlot(instagramAccountId, requeueAttempt);
+      rateLimit = await reserveDMSlot(instagramAccountId);
     } catch (error) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
@@ -592,52 +857,29 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         automation.workspaceId,
         usage.periodStart
       );
-
-      if (rateLimit.shouldSkip) {
-        await prisma.dmLog.update({
-          where: {
-            automationId_commentId: {
-              automationId: automation.id,
-              commentId,
-            },
-          },
-          data: {
-            status: "SKIPPED_RATE_LIMIT",
-            matchedKeyword: matchResult.matchedKeyword,
-            errorMessage: "Hourly Instagram DM rate limit reached",
-          },
-        });
-        continue;
-      }
-
-      if (rateLimit.shouldRequeue) {
-        await prisma.dmLog.update({
-          where: {
-            automationId_commentId: {
-              automationId: automation.id,
-              commentId,
-            },
-          },
-          data: {
-            status: "PENDING",
-            matchedKeyword: matchResult.matchedKeyword,
-            errorMessage: "Hourly rate limit hit; retry scheduled",
-          },
-        });
-
-        await getDMQueue().add(
-          "process-comment",
-          {
-            ...job.data,
-            requeueAttempt: requeueAttempt + 1,
-          },
-          {
-            delay: rateLimit.requeueDelayMs,
-            jobId: `comment_${instagramAccountId}_${commentId}_retry_${requeueAttempt + 1}`,
-          }
-        );
-        continue;
-      }
+      // Never drop it: book a send time after the hourly window resets.
+      const delayMs = await queueCommentForSlot(
+        job,
+        automation.id,
+        commentId,
+        Date.now() + rateLimit.requeueDelayMs,
+        "Hourly DM limit reached"
+      );
+      if (delayMs === null) return;
+      // The public reply leg above may have just posted the campaign's reply.
+      const replied = await prisma.dmLog.findUnique({
+        where: { automationId_commentId: { automationId: automation.id, commentId } },
+        select: { publicReplySentAt: true },
+      });
+      await postQueuedNotice(
+        accessToken,
+        instagramAccountId,
+        automation.id,
+        commentId,
+        delayMs,
+        Boolean(replied?.publicReplySentAt)
+      );
+      return;
     }
 
     // With an opening DM, the private reply is a button message; tapping it
@@ -778,6 +1020,20 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         automation.workspaceId,
         usage.periodStart
       );
+      // Nothing was delivered, so don't let it count against the hourly cap.
+      await releaseDMSlot(instagramAccountId).catch(() => {});
+
+      if (error instanceof RateLimitError) {
+        const ms = await pauseAccount(instagramAccountId, error);
+        await requeueAfterPause(
+          job,
+          automation.id,
+          commentId,
+          ms,
+          `Instagram rate limit (${error.code})`
+        );
+        return;
+      }
 
       await prisma.dmLog.update({
         where: {
@@ -966,6 +1222,8 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     });
   } catch (error) {
     await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
+    // Throttled, not refused: processJob pauses the account and retries later.
+    if (error instanceof RateLimitError) throw error;
 
     // The read fallback is speculative: it only runs when the user read the
     // opening DM and never tapped the button, which means they never messaged
@@ -1044,6 +1302,7 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
       })
     );
   } catch (error) {
+    if (error instanceof RateLimitError) throw error;
     console.log(
       "[DM Worker] Failed to send follow-up message:",
       formatError(error)
@@ -1277,6 +1536,7 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
         automation.workspaceId,
         usage.periodStart
       );
+      if (error instanceof RateLimitError) throw error;
       await prisma.dmLog.upsert({
         where: {
           automationId_commentId: {
@@ -1302,15 +1562,56 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   }
 }
 
+/**
+ * Button taps, follow-ups and DM replies: if the account is paused (or Meta
+ * throttles this send), re-run the job after the cooldown instead of failing.
+ * Comment jobs handle this inline so their DmLog shows the expected send time.
+ */
+async function runWhenAccountReady(
+  job: Job<DmQueueJob>,
+  run: () => Promise<void>
+): Promise<void> {
+  const { instagramAccountId } = job.data;
+  const expired = () => Date.now() - firstSeenAt(job) > MESSAGING_WINDOW_MS;
+
+  const cooldownMs = await getAccountCooldownMs(instagramAccountId);
+  if (cooldownMs > 0) {
+    if (expired()) {
+      console.warn(`[DM Worker] Dropping ${job.id}: messaging window closed while rate limited`);
+      return;
+    }
+    await deferJob(job, withJitter(cooldownMs));
+    return;
+  }
+
+  try {
+    await run();
+  } catch (error) {
+    if (!(error instanceof RateLimitError)) throw error;
+    const ms = await pauseAccount(instagramAccountId, error);
+    if (expired()) {
+      console.warn(`[DM Worker] Dropping ${job.id}: messaging window closed while rate limited`);
+      return;
+    }
+    await deferJob(job, withJitter(ms));
+  }
+}
+
 async function processJob(job: Job<DmQueueJob>): Promise<void> {
   if (job.name === POSTBACK_JOB_NAME) {
-    return processPostback(job as Job<ProcessPostbackJob>);
+    return runWhenAccountReady(job, () =>
+      processPostback(job as Job<ProcessPostbackJob>)
+    );
   }
   if (job.name === FOLLOWUP_JOB_NAME) {
-    return processFollowUp(job as Job<ProcessFollowUpJob>);
+    return runWhenAccountReady(job, () =>
+      processFollowUp(job as Job<ProcessFollowUpJob>)
+    );
   }
   if (job.name === MESSAGE_JOB_NAME) {
-    return processMessage(job as Job<ProcessMessageJob>);
+    return runWhenAccountReady(job, () =>
+      processMessage(job as Job<ProcessMessageJob>)
+    );
   }
   return processComment(job as Job<ProcessCommentJob>);
 }

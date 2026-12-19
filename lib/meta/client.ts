@@ -28,10 +28,57 @@ export class TokenExpiredError extends MetaApiError {
 }
 
 export class RateLimitError extends MetaApiError {
-  constructor(message: string, fbTraceId?: string) {
-    super(368, undefined, fbTraceId, message);
+  constructor(
+    message: string,
+    fbTraceId?: string,
+    code: number = 368,
+    // How long Meta says to wait before calling again, when it tells us
+    // (x-business-use-case-usage / x-app-usage headers). Undefined = unknown.
+    public retryAfterMs?: number
+  ) {
+    super(code, undefined, fbTraceId, message);
     this.name = "RateLimitError";
   }
+}
+
+// Meta error codes that all mean "too many calls, wait and retry":
+// 4 app-level, 17 user-level, 32 page-level, 368 temporarily blocked,
+// 613 calls-per-hour exceeded, 80002 Instagram business use case,
+// 80006 messenger business use case.
+const RATE_LIMIT_CODES = new Set([4, 17, 32, 368, 613, 80002, 80006]);
+
+/**
+ * Meta reports throttling detail in usage headers. The business-use-case
+ * header carries `estimated_time_to_regain_access` in minutes per bucket;
+ * take the longest one. Returns undefined when absent or zero.
+ */
+export function parseRetryAfterMs(headers: Headers): number | undefined {
+  let maxMinutes = 0;
+  for (const name of ["x-business-use-case-usage", "x-app-usage"]) {
+    const raw = headers.get(name);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      const buckets: unknown[] = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object"
+          ? Object.values(parsed as Record<string, unknown>).flat()
+          : [];
+      const candidates = buckets.length > 0 ? buckets : [parsed];
+      for (const bucket of candidates) {
+        const minutes = Number(
+          (bucket as { estimated_time_to_regain_access?: unknown })
+            ?.estimated_time_to_regain_access ?? 0
+        );
+        if (Number.isFinite(minutes) && minutes > maxMinutes) {
+          maxMinutes = minutes;
+        }
+      }
+    } catch {
+      // Malformed header — ignore, caller falls back to a default cooldown.
+    }
+  }
+  return maxMinutes > 0 ? maxMinutes * 60_000 : undefined;
 }
 
 export class PermissionError extends MetaApiError {
@@ -118,13 +165,18 @@ async function handleResponse<T>(response: Response): Promise<T> {
     const traceId = err?.fbtrace_id;
     const message = err?.message ?? "Unknown Meta API error";
 
+    if (RATE_LIMIT_CODES.has(code)) {
+      throw new RateLimitError(
+        message,
+        traceId,
+        code,
+        parseRetryAfterMs(response.headers)
+      );
+    }
+
     switch (code) {
       case 190:
         throw new TokenExpiredError(message, traceId);
-      case 368:
-      case 4:
-      case 17:
-        throw new RateLimitError(message, traceId);
       case 10:
       case 100:
       case 200:
