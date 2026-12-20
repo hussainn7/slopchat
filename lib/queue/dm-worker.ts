@@ -35,12 +35,14 @@ import {
   getScheduleShiftMs,
   hasCommentBooking,
   holdsCommentBooking,
+  lockRecipient,
   releaseDMSlot,
   reserveDMSlot,
   reserveNoticeSlot,
   scheduleSendSlot,
   setAccountCooldown,
   setCommentBooking,
+  unlockRecipient,
   withJitter,
 } from "@/lib/utils/rate-limiter";
 import {
@@ -205,6 +207,68 @@ async function postQueuedNotice(
     }
     console.log("[DM Worker] Queued notice not posted:", formatError(error));
   }
+}
+
+/**
+ * One DM per person per campaign. Returns why this comment should be skipped
+ * because its author was already contacted, or null to go ahead.
+ *  - Any SENT log for this campaign and person (another comment, a DM-keyword
+ *    reply or a button reveal) means they already have it.
+ *  - With `includeQueued`, another of their comments already waiting in line
+ *    (PENDING with a live booking) also counts, so repeat comments don't each
+ *    take a send slot. A PENDING row without a live booking is ignored, so a
+ *    lost job can never strand the person.
+ */
+async function alreadyContacted(
+  instagramAccountId: string,
+  automationId: string,
+  commenterId: string,
+  commentId: string,
+  includeQueued: boolean
+): Promise<string | null> {
+  const sent = await prisma.dmLog.findFirst({
+    where: {
+      automationId,
+      commenterId,
+      status: "SENT",
+      commentId: { not: commentId },
+    },
+    select: { commentId: true },
+  });
+  if (sent) return "Already sent this person the DM for this campaign";
+  if (!includeQueued) return null;
+
+  const queued = await prisma.dmLog.findMany({
+    where: {
+      automationId,
+      commenterId,
+      status: "PENDING",
+      commentId: { not: commentId },
+      NOT: [
+        { commentId: { startsWith: "reveal:" } },
+        { commentId: { startsWith: "dm:" } },
+      ],
+    },
+    select: { commentId: true },
+    take: 5,
+  });
+  for (const other of queued) {
+    if (await hasCommentBooking(instagramAccountId, other.commentId)) {
+      return "This person's earlier comment is already in line for the DM";
+    }
+  }
+  return null;
+}
+
+async function skipAsContacted(
+  automationId: string,
+  commentId: string,
+  reason: string
+): Promise<void> {
+  await prisma.dmLog.update({
+    where: { automationId_commentId: { automationId, commentId } },
+    data: { status: "SKIPPED_DEDUP", errorMessage: reason },
+  });
 }
 
 /**
@@ -672,6 +736,22 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       });
     }
 
+    // One DM per person per campaign: a repeat comment from someone who
+    // already got it (or is already in line) is skipped, not queued.
+    if (needsDm) {
+      const contacted = await alreadyContacted(
+        instagramAccountId,
+        automation.id,
+        commenterId,
+        commentId,
+        job.data.slotAt === undefined
+      );
+      if (contacted) {
+        await skipAsContacted(automation.id, commentId, contacted);
+        continue;
+      }
+    }
+
     // One job per comment in line. A job that was booked but isn't the
     // comment's owner is a duplicate (webhook retry / poll): drop it. An
     // unbooked job for a comment already in line is dropped too.
@@ -908,6 +988,31 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       return;
     }
 
+    // Final guard right before sending: re-check that this person hasn't been
+    // DM'd for this campaign meanwhile, and hold a short per-person lock so two
+    // of their comments can't send at the same moment.
+    const contactedNow = await alreadyContacted(
+      instagramAccountId,
+      automation.id,
+      commenterId,
+      commentId,
+      false
+    );
+    if (contactedNow) {
+      await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
+      await releaseDMSlot(instagramAccountId).catch(() => {});
+      await skipAsContacted(automation.id, commentId, contactedNow);
+      continue;
+    }
+    if (!(await lockRecipient(instagramAccountId, automation.id, commenterId))) {
+      // Another comment of theirs is mid-send; look again in a minute (it will
+      // then see that DM as SENT and skip).
+      await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
+      await releaseDMSlot(instagramAccountId).catch(() => {});
+      await deferJob(job, 60_000);
+      return;
+    }
+
     // With an opening DM, the private reply is a button message; tapping it
     // fires a postback that delivers the reveal (see processPostback). Without
     // one, we send the reveal text directly as today.
@@ -1046,8 +1151,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         automation.workspaceId,
         usage.periodStart
       );
-      // Nothing was delivered, so don't let it count against the hourly cap.
+      // Nothing was delivered, so don't let it count against the hourly cap,
+      // and let this person's other comment (if any) try.
       await releaseDMSlot(instagramAccountId).catch(() => {});
+      await unlockRecipient(instagramAccountId, automation.id, commenterId).catch(() => {});
 
       if (error instanceof RateLimitError) {
         const ms = await pauseAccount(instagramAccountId, error);
@@ -1117,7 +1224,11 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   // instead of only firing once per person.
   const dedupeId = `reveal:${userId}`;
 
-  if (fallback) {
+  // A tap that had to wait out a rate limit is skipped if the link already
+  // reached this person after the tap (several taps during a pause would
+  // otherwise all deliver at once when it lifts).
+  const deferred = (job.data.deferrals ?? 0) > 0;
+  if (fallback || deferred) {
     const existingReveal = await prisma.dmLog.findUnique({
       where: {
         automationId_commentId: {
@@ -1126,7 +1237,11 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
         },
       },
     });
-    if (existingReveal?.status === "SENT") return;
+    if (existingReveal?.status === "SENT") {
+      if (fallback) return;
+      const sentAt = existingReveal.dmSentAt?.getTime() ?? 0;
+      if (sentAt >= firstSeenAt(job)) return;
+    }
   }
 
   // Personalize {username} from the opening DM log for this user, if present.
@@ -1393,6 +1508,22 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
       existingLog?.status === "SKIPPED_PLAN_LIMIT"
     ) {
       continue;
+    }
+
+    // A keyword DM that had to wait out a rate limit is skipped if this person
+    // already got this campaign's DM after they sent it (several "keyword"
+    // messages during a pause would otherwise all be answered at once).
+    if ((job.data.deferrals ?? 0) > 0) {
+      const answered = await prisma.dmLog.findFirst({
+        where: {
+          automationId: automation.id,
+          commenterId: senderId,
+          status: "SENT",
+          dmSentAt: { gte: new Date(firstSeenAt(job)) },
+        },
+        select: { id: true },
+      });
+      if (answered) continue;
     }
 
     const logBase = {

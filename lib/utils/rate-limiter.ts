@@ -399,6 +399,36 @@ export async function holdsCommentBooking(
 }
 
 /**
+ * Short lock so two comments from the same person can't both be DM'd at the
+ * same moment (concurrent jobs). Returns false if another send holds it.
+ */
+export async function lockRecipient(
+  instagramAccountId: string,
+  automationId: string,
+  recipientId: string,
+  ttlMs: number = 10 * 60 * 1000
+): Promise<boolean> {
+  const ok = await getRedis().set(
+    `rate:{${instagramAccountId}}:dmto:${automationId}:${recipientId}`,
+    "1",
+    "PX",
+    ttlMs,
+    "NX"
+  );
+  return ok === "OK";
+}
+
+export async function unlockRecipient(
+  instagramAccountId: string,
+  automationId: string,
+  recipientId: string
+): Promise<void> {
+  await getRedis().del(
+    `rate:{${instagramAccountId}}:dmto:${automationId}:${recipientId}`
+  );
+}
+
+/**
  * Backwards-compatible helper for tests and admin scripts.
  * Prefer reserveDMSlot in workers.
  */

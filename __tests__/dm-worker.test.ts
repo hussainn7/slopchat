@@ -23,6 +23,8 @@ const {
   mockHasCommentBooking,
   mockHoldsCommentBooking,
   mockSetCommentBooking,
+  mockLockRecipient,
+  mockUnlockRecipient,
   mockQueueAdd,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
@@ -35,6 +37,7 @@ const {
     dmLog: {
       findUnique: vi.fn(),
       findFirst: vi.fn(),
+      findMany: vi.fn(),
       upsert: vi.fn(),
       update: vi.fn(),
       create: vi.fn(),
@@ -67,6 +70,8 @@ const {
   mockHasCommentBooking: vi.fn(),
   mockHoldsCommentBooking: vi.fn(),
   mockSetCommentBooking: vi.fn(),
+  mockLockRecipient: vi.fn(),
+  mockUnlockRecipient: vi.fn(),
   mockQueueAdd: vi.fn(),
   mockReserveWorkspaceDMSend: vi.fn(),
   mockReleaseWorkspaceDMReservation: vi.fn(),
@@ -134,6 +139,8 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
   hasCommentBooking: mockHasCommentBooking,
   holdsCommentBooking: mockHoldsCommentBooking,
   setCommentBooking: mockSetCommentBooking,
+  lockRecipient: mockLockRecipient,
+  unlockRecipient: mockUnlockRecipient,
   // No randomness in tests: deferred delays are exact.
   withJitter: (ms: number) => ms,
 }));
@@ -269,6 +276,9 @@ beforeEach(() => {
   mockHasCommentBooking.mockResolvedValue(false);
   mockHoldsCommentBooking.mockResolvedValue(true);
   mockSetCommentBooking.mockResolvedValue(undefined);
+  mockLockRecipient.mockResolvedValue(true);
+  mockUnlockRecipient.mockResolvedValue(undefined);
+  mockPrisma.dmLog.findMany.mockResolvedValue([]);
   mockSendCommentReply.mockResolvedValue({ id: "reply_1" });
 
   mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
@@ -703,6 +713,108 @@ describe("DM Worker — Full Pipeline", () => {
 
     expect(mockSendPrivateReply).not.toHaveBeenCalled();
     expect(mockQueueAdd).not.toHaveBeenCalled();
+  });
+
+  describe("one DM per person per campaign", () => {
+    // findFirst also serves the cross-campaign check; only answer the
+    // same-campaign, same-person SENT lookup.
+    function personAlreadySent() {
+      mockPrisma.dmLog.findFirst.mockImplementation(
+        async (args: { where?: Record<string, unknown> } = {}) =>
+          args.where?.commenterId === "commenter_999" &&
+          args.where?.automationId === "auto_789" &&
+          args.where?.status === "SENT"
+            ? { commentId: "earlier_comment" }
+            : null
+      );
+    }
+
+    it("skips a repeat comment from someone who already got the DM", async () => {
+      personAlreadySent();
+
+      const processor = getProcessor();
+      await processor(createMockJob());
+
+      expect(mockSendPrivateReply).not.toHaveBeenCalled();
+      expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
+      expect(mockQueueAdd).not.toHaveBeenCalled();
+      expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: "SKIPPED_DEDUP",
+            errorMessage: expect.stringContaining("Already sent this person"),
+          }),
+        })
+      );
+    });
+
+    it("skips a repeat comment while their earlier one is already in line", async () => {
+      mockPrisma.dmLog.findMany.mockResolvedValue([{ commentId: "earlier_comment" }]);
+      mockHasCommentBooking.mockImplementation(
+        async (_a: string, c: string) => c === "earlier_comment"
+      );
+      mockGetBacklogMs.mockResolvedValue(600_000);
+
+      const processor = getProcessor();
+      await processor(createMockJob());
+
+      expect(mockScheduleSendSlot).not.toHaveBeenCalled();
+      expect(mockQueueAdd).not.toHaveBeenCalled();
+      expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ status: "SKIPPED_DEDUP" }),
+        })
+      );
+    });
+
+    it("ignores an earlier PENDING comment that has no live place in line", async () => {
+      mockPrisma.dmLog.findMany.mockResolvedValue([{ commentId: "stale_comment" }]);
+      mockHasCommentBooking.mockResolvedValue(false);
+
+      const processor = getProcessor();
+      await processor(createMockJob());
+
+      expect(mockSendPrivateReply).toHaveBeenCalled();
+    });
+
+    it("re-checks right before sending, for a booked DM whose person got it meanwhile", async () => {
+      personAlreadySent();
+
+      const processor = getProcessor();
+      await processor(createMockJob({ ...mockJobData, slotAt: Date.now(), shiftSeen: 0 }));
+
+      expect(mockSendPrivateReply).not.toHaveBeenCalled();
+      expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ status: "SKIPPED_DEDUP" }),
+        })
+      );
+    });
+
+    it("waits instead of sending when another comment of theirs is mid-send", async () => {
+      mockLockRecipient.mockResolvedValue(false);
+
+      const processor = getProcessor();
+      await processor(createMockJob());
+
+      expect(mockSendPrivateReply).not.toHaveBeenCalled();
+      expect(mockReleaseWorkspaceDMReservation).toHaveBeenCalled();
+      expect(mockReleaseDMSlot).toHaveBeenCalledWith("ig_456");
+      expect(mockQueueAdd).toHaveBeenCalledWith(
+        "process-comment",
+        expect.anything(),
+        expect.objectContaining({ delay: 60_000 })
+      );
+    });
+
+    it("releases the person lock when the send fails", async () => {
+      mockSendPrivateReply.mockRejectedValue(new Error("API Error"));
+
+      const processor = getProcessor();
+      await expect(processor(createMockJob())).rejects.toThrow("API Error");
+
+      expect(mockUnlockRecipient).toHaveBeenCalledWith("ig_456", "auto_789", "commenter_999");
+    });
   });
 
   it("should send a DM whose booked turn has come, despite the backlog behind it", async () => {
@@ -1148,10 +1260,12 @@ describe("DM Worker — Full Pipeline", () => {
 describe("DM Worker — one private reply per comment", () => {
   it("should skip a campaign when another already used the comment's private reply", async () => {
     mockPrisma.dmLog.findFirst.mockImplementation(
-      async (args: { where?: { status?: string } } = {}) =>
-        args.where?.status === "SENT"
+      async (args: { where?: { status?: string; commentId?: unknown } } = {}) =>
+        args.where?.status === "SENT" && args.where?.commentId === "comment_555"
           ? { automation: { name: "openreply 1" } }
-          : { commenterName: "commenter_user" }
+          : args.where?.status === "SENT"
+            ? null
+            : { commenterName: "commenter_user" }
     );
 
     const processor = getProcessor();
@@ -1251,6 +1365,24 @@ describe("DM Worker — DM keyword trigger", () => {
 
   beforeEach(() => {
     mockPrisma.automation.findMany.mockResolvedValue([dmTriggerAutomation]);
+  });
+
+  it("should not answer a keyword DM that waited out a pause if they got the DM since", async () => {
+    mockPrisma.dmLog.findFirst.mockImplementation(
+      async (args: { where?: Record<string, unknown> } = {}) =>
+        args.where?.commenterId === "commenter_999" && args.where?.dmSentAt
+          ? { id: "log_sent" }
+          : null
+    );
+
+    const processor = getProcessor();
+    await processor({
+      ...createMockMessageJob({ deferrals: 1, firstSeenAt: Date.now() - 3_600_000 }),
+      timestamp: Date.now(),
+    });
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
   });
 
   it("should reply to a DM whose text matches the campaign keywords", async () => {
@@ -1411,5 +1543,39 @@ describe("DM Worker — DM keyword trigger", () => {
         create: expect.objectContaining({ status: "FAILED" }),
       })
     );
+  });
+});
+
+describe("DM Worker — waited button taps", () => {
+  it("skips a tap that waited out a pause when the link was delivered after the tap", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue({ ...mockAutomation, requireFollow: false });
+    mockPrisma.dmLog.findUnique.mockResolvedValue({ status: "SENT", dmSentAt: new Date() });
+
+    const processor = getProcessor();
+    await processor({
+      ...createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "reveal:auto_789",
+        deferrals: 1,
+        firstSeenAt: Date.now() - 60 * 60_000,
+      }),
+    });
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+  });
+
+  it("still re-sends on a fresh tap (taps re-send on purpose)", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue({ ...mockAutomation, requireFollow: false });
+    mockPrisma.dmLog.findUnique.mockResolvedValue({ status: "SENT", dmSentAt: new Date() });
+
+    const processor = getProcessor();
+    await processor(createMockPostbackJob());
+
+    expect(
+      mockSendDirectMessage.mock.calls.length +
+        mockSendDirectMessageWithLinkButton.mock.calls.length
+    ).toBe(1);
   });
 });
