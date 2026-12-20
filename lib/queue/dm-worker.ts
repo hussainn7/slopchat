@@ -574,6 +574,23 @@ async function sendRevealDirectMessage(
   }
 }
 
+/**
+ * Comments first seen after this time are handled by another tool (LinkDM),
+ * so they never get a comment DM from here. Override with COMMENT_DM_CUTOFF
+ * (an ISO time), or set it to "off" to turn the cutoff off.
+ */
+const DEFAULT_COMMENT_DM_CUTOFF = "2026-12-20T18:00:00Z";
+const HANDED_OFF_REASON =
+  "Comment came in after the hand-off to another DM tool; not sent from here";
+
+export function isAfterCommentDmCutoff(firstSeen: Date): boolean {
+  const raw = process.env.COMMENT_DM_CUTOFF ?? DEFAULT_COMMENT_DM_CUTOFF;
+  if (!raw || raw.toLowerCase() === "off") return false;
+  const cutoff = Date.parse(raw);
+  if (Number.isNaN(cutoff)) return false;
+  return firstSeen.getTime() >= cutoff;
+}
+
 async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
   console.log(`[DM Worker] Starting to process comment: ${job.data.commentText} for reel ${job.data.mediaId}`);
   const {
@@ -656,6 +673,32 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     // limit) must still come back so the public reply can be retried — unless
     // Meta already said the comment object is gone (deleted / no permission).
     if (existingLog?.status === "SKIPPED_PLAN_LIMIT") continue;
+
+    // Comments first seen after the hand-off cutoff belong to another tool
+    // (LinkDM). Never DM them from here, or the person could get two DMs.
+    const firstSeen = existingLog?.createdAt ?? new Date();
+    if (needsDm && isAfterCommentDmCutoff(firstSeen)) {
+      await prisma.dmLog.upsert({
+        where: {
+          automationId_commentId: { automationId: automation.id, commentId },
+        },
+        create: {
+          workspaceId: automation.workspaceId,
+          automationId: automation.id,
+          instagramAccountId: automation.instagramAccountId,
+          commenterId,
+          commenterName,
+          commentText,
+          commentId,
+          matchedKeyword: matchResult.matchedKeyword,
+          status: "SKIPPED_DEDUP",
+          errorMessage: HANDED_OFF_REASON,
+        },
+        update: { status: "SKIPPED_DEDUP", errorMessage: HANDED_OFF_REASON },
+      });
+      continue;
+    }
+
     if (
       alreadyDmd &&
       (alreadyPublicReplied ||

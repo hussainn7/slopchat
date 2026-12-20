@@ -196,7 +196,7 @@ vi.mock("bullmq", () => {
   };
 });
 
-import { createDMWorker } from "../lib/queue/dm-worker";
+import { createDMWorker, isAfterCommentDmCutoff } from "../lib/queue/dm-worker";
 import { RateLimitError } from "@/lib/meta/client";
 
 const usagePeriodStart = new Date("2026-05-01T00:00:00.000Z");
@@ -282,6 +282,7 @@ function createMockPostbackJob(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  process.env.COMMENT_DM_CUTOFF = "off";
 
   mockGetAccountCooldownMs.mockResolvedValue(0);
   mockSetAccountCooldown.mockImplementation(
@@ -1698,5 +1699,15 @@ describe("DM Worker — waited button taps", () => {
       mockSendDirectMessage.mock.calls.length +
         mockSendDirectMessageWithLinkButton.mock.calls.length
     ).toBe(1);
+  });
+});
+
+describe("DM Worker — hand-off cutoff", () => {
+  it("only blocks comments first seen at or after the cutoff", () => {
+    process.env.COMMENT_DM_CUTOFF = "2026-12-20T18:00:00Z";
+    expect(isAfterCommentDmCutoff(new Date("2026-12-20T17:59:59Z"))).toBe(false);
+    expect(isAfterCommentDmCutoff(new Date("2026-12-20T18:00:00Z"))).toBe(true);
+    process.env.COMMENT_DM_CUTOFF = "off";
+    expect(isAfterCommentDmCutoff(new Date("2030-01-01T00:00:00Z"))).toBe(false);
   });
 });
