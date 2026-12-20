@@ -31,6 +31,8 @@ import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 import {
   acquireSendPermit,
+  pausePublicReplies,
+  publicRepliesPaused,
   markSendSucceeded,
   releaseSendPermit,
   getAccountCooldownMs,
@@ -198,6 +200,7 @@ async function postQueuedNotice(
 ): Promise<void> {
   if (alreadyReplied || !queueNoticeEnabled()) return;
   try {
+    if (await publicRepliesPaused(instagramAccountId)) return;
     if (!(await reserveNoticeSlot(instagramAccountId))) return;
     await sendCommentReply(accessToken, commentId, buildQueueNotice(delayMs));
     await prisma.dmLog.update({
@@ -205,9 +208,16 @@ async function postQueuedNotice(
       data: { publicReplySentAt: new Date(), publicReplyError: null },
     });
   } catch (error) {
-    // Throttled here too: pause the account; queued DMs slide back with it.
+    // Commenting is blocked/throttled: stop public replies for a while. DMs
+    // are a separate limit and carry on.
     if (error instanceof RateLimitError) {
-      await pauseAccount(instagramAccountId, error).catch(() => {});
+      await pausePublicReplies(instagramAccountId).catch(() => {});
+      await recordThrottle(instagramAccountId, {
+        ...(error.details ?? { code: error.code }),
+        message: error.message,
+        kind: "public-reply",
+        pausedMs: 0,
+      }).catch(() => {});
     }
     console.log("[DM Worker] Queued notice not posted:", formatError(error));
   }
@@ -855,7 +865,8 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     if (
       automation.publicReplyEnabled &&
       replyPool.length > 0 &&
-      !existingLog?.publicReplySentAt
+      !existingLog?.publicReplySentAt &&
+      !(await publicRepliesPaused(instagramAccountId))
     ) {
       try {
         const chosen = replyPool[Math.floor(Math.random() * replyPool.length)];
@@ -884,17 +895,16 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             data: { publicReplyError: formatError(error) },
           })
           .catch(() => {});
+        // Commenting blocked/throttled: pause public replies only and go on
+        // to the DM, which is a separate limit.
         if (error instanceof RateLimitError) {
-          const ms = await pauseAccount(instagramAccountId, error);
-          await requeueAfterPause(
-            job,
-            automation.id,
-            commentId,
-            ms,
-            `Instagram rate limit (${error.code})`,
-            needsDm
-          );
-          return;
+          await pausePublicReplies(instagramAccountId).catch(() => {});
+          await recordThrottle(instagramAccountId, {
+            ...(error.details ?? { code: error.code }),
+            message: error.message,
+            kind: "public-reply",
+            pausedMs: 0,
+          }).catch(() => {});
         }
       }
     }

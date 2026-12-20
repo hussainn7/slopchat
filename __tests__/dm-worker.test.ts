@@ -26,6 +26,8 @@ const {
   mockLockRecipient,
   mockUnlockRecipient,
   mockAcquireSendPermit,
+  mockPausePublicReplies,
+  mockPublicRepliesPaused,
   mockMarkSendSucceeded,
   mockReleaseSendPermit,
   mockQueueAdd,
@@ -76,6 +78,8 @@ const {
   mockLockRecipient: vi.fn(),
   mockUnlockRecipient: vi.fn(),
   mockAcquireSendPermit: vi.fn(),
+  mockPausePublicReplies: vi.fn(),
+  mockPublicRepliesPaused: vi.fn(),
   mockMarkSendSucceeded: vi.fn(),
   mockReleaseSendPermit: vi.fn(),
   mockQueueAdd: vi.fn(),
@@ -149,6 +153,8 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
   lockRecipient: mockLockRecipient,
   unlockRecipient: mockUnlockRecipient,
   acquireSendPermit: mockAcquireSendPermit,
+  pausePublicReplies: mockPausePublicReplies,
+  publicRepliesPaused: mockPublicRepliesPaused,
   markSendSucceeded: mockMarkSendSucceeded,
   releaseSendPermit: mockReleaseSendPermit,
   // No randomness in tests: deferred delays are exact.
@@ -289,6 +295,8 @@ beforeEach(() => {
   mockLockRecipient.mockResolvedValue(true);
   mockUnlockRecipient.mockResolvedValue(undefined);
   mockAcquireSendPermit.mockResolvedValue(true);
+  mockPausePublicReplies.mockResolvedValue(undefined);
+  mockPublicRepliesPaused.mockResolvedValue(false);
   mockMarkSendSucceeded.mockResolvedValue(undefined);
   mockReleaseSendPermit.mockResolvedValue(undefined);
   mockPrisma.dmLog.findMany.mockResolvedValue([]);
@@ -667,15 +675,50 @@ describe("DM Worker — Full Pipeline", () => {
     expect(mockQueueAdd).toHaveBeenCalled();
   });
 
-  it("should pause the account if the notice itself is rate limited", async () => {
+  it("should pause only public replies if the notice itself is blocked", async () => {
     mockGetBacklogMs.mockResolvedValue(600_000);
-    mockSendCommentReply.mockRejectedValue(new RateLimitError("slow down", undefined, 613));
+    mockSendCommentReply.mockRejectedValue(new RateLimitError("comment blocked", undefined, 368));
 
     const processor = getProcessor();
     await processor(createMockJob());
 
-    expect(mockSetAccountCooldown).toHaveBeenCalledWith("ig_456", undefined);
+    expect(mockPausePublicReplies).toHaveBeenCalledWith("ig_456");
+    expect(mockSetAccountCooldown).not.toHaveBeenCalled();
     expect(mockQueueAdd).toHaveBeenCalled();
+  });
+
+  it("should still send the DM when Instagram blocks the public reply", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([{
+      ...mockAutomation,
+      publicReplyEnabled: true,
+      publicReplyMessages: ["sent you a DM!"],
+    }]);
+    mockSendCommentReply.mockRejectedValue(new RateLimitError("comment blocked", undefined, 368));
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockPausePublicReplies).toHaveBeenCalledWith("ig_456");
+    expect(mockSetAccountCooldown).not.toHaveBeenCalled();
+    const dmCalls =
+      mockSendPrivateReply.mock.calls.length +
+      mockSendPrivateReplyWithButton.mock.calls.length +
+      mockSendPrivateReplyWithLinkButton.mock.calls.length;
+    expect(dmCalls).toBe(1);
+  });
+
+  it("should skip public replies while they are paused", async () => {
+    mockPublicRepliesPaused.mockResolvedValue(true);
+    mockPrisma.automation.findMany.mockResolvedValue([{
+      ...mockAutomation,
+      publicReplyEnabled: true,
+      publicReplyMessages: ["sent you a DM!"],
+    }]);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
   });
 
   it("should not post a notice while Instagram has the account paused", async () => {

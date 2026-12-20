@@ -319,6 +319,24 @@ export async function acquireSendPermit(instagramAccountId: string): Promise<boo
   return ok === "OK";
 }
 
+/**
+ * Public comment replies (campaign replies and queue notices) have their own
+ * pause. Instagram blocks commenting separately from DMs (e.g. 368 "comment
+ * blocked"), so a block there must not hold up DMs, and must not be hammered.
+ */
+export const PUBLIC_REPLY_PAUSE_MS = 6 * 60 * 60 * 1000;
+
+export async function pausePublicReplies(
+  instagramAccountId: string,
+  durationMs: number = PUBLIC_REPLY_PAUSE_MS
+): Promise<void> {
+  await getRedis().set(`rate:{${instagramAccountId}}:replypause`, "1", "PX", durationMs);
+}
+
+export async function publicRepliesPaused(instagramAccountId: string): Promise<boolean> {
+  return (await getRedis().exists(`rate:{${instagramAccountId}}:replypause`)) === 1;
+}
+
 /** A DM went through: end probation and reset the pause escalation. */
 export async function markSendSucceeded(instagramAccountId: string): Promise<void> {
   await getRedis().del(
