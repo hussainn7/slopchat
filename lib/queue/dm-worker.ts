@@ -45,6 +45,7 @@ import {
   scheduleSendSlot,
   setAccountCooldown,
   setCommentBooking,
+  recordThrottle,
   unlockRecipient,
   withJitter,
 } from "@/lib/utils/rate-limiter";
@@ -314,6 +315,11 @@ async function pauseAccount(
   error: RateLimitError
 ): Promise<number> {
   const ms = await setAccountCooldown(instagramAccountId, error.retryAfterMs);
+  await recordThrottle(instagramAccountId, {
+    ...(error.details ?? { code: error.code }),
+    message: error.message,
+    pausedMs: ms,
+  }).catch(() => {});
   console.warn(
     `[DM Worker] Instagram rate limit (${error.code}) on ${instagramAccountId}; pausing ${Math.round(ms / 60_000)}m`
   );

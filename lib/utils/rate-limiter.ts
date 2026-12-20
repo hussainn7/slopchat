@@ -477,6 +477,20 @@ export async function unlockRecipient(
   );
 }
 
+/** Keep Meta's last few throttle responses for diagnosis (no tokens). */
+export async function recordThrottle(
+  instagramAccountId: string,
+  detail: Record<string, unknown>
+): Promise<void> {
+  const key = `rate:{${instagramAccountId}}:throttles`;
+  await getRedis()
+    .multi()
+    .lpush(key, JSON.stringify({ at: new Date().toISOString(), ...detail }))
+    .ltrim(key, 0, 19)
+    .pexpire(key, 3 * 24 * 60 * 60 * 1000)
+    .exec();
+}
+
 /**
  * Backwards-compatible helper for tests and admin scripts.
  * Prefer reserveDMSlot in workers.

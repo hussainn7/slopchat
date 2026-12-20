@@ -34,7 +34,9 @@ export class RateLimitError extends MetaApiError {
     code: number = 368,
     // How long Meta says to wait before calling again, when it tells us
     // (x-business-use-case-usage / x-app-usage headers). Undefined = unknown.
-    public retryAfterMs?: number
+    public retryAfterMs?: number,
+    // Raw throttle detail from Meta (subcode, usage headers) for diagnosis.
+    public details?: Record<string, unknown>
   ) {
     super(code, undefined, fbTraceId, message);
     this.name = "RateLimitError";
@@ -166,11 +168,30 @@ async function handleResponse<T>(response: Response): Promise<T> {
     const message = err?.message ?? "Unknown Meta API error";
 
     if (RATE_LIMIT_CODES.has(code)) {
+      const headers: Record<string, string> = {};
+      for (const name of [
+        "x-business-use-case-usage",
+        "x-app-usage",
+        "x-ad-account-usage",
+        "retry-after",
+      ]) {
+        const value = response.headers.get(name);
+        if (value) headers[name] = value;
+      }
       throw new RateLimitError(
         message,
         traceId,
         code,
-        parseRetryAfterMs(response.headers)
+        parseRetryAfterMs(response.headers),
+        {
+          code,
+          subcode,
+          type: err?.type,
+          userTitle: (err as { error_user_title?: string } | undefined)?.error_user_title,
+          userMsg: (err as { error_user_msg?: string } | undefined)?.error_user_msg,
+          url: response.url.replace(/access_token=[^&]+/, "access_token=…"),
+          headers,
+        }
       );
     }
 

@@ -138,6 +138,7 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
   releaseDMSlot: mockReleaseDMSlot,
   getAccountCooldownMs: mockGetAccountCooldownMs,
   setAccountCooldown: mockSetAccountCooldown,
+  recordThrottle: vi.fn().mockResolvedValue(undefined),
   scheduleSendSlot: mockScheduleSendSlot,
   getBacklogMs: mockGetBacklogMs,
   getScheduleShiftMs: mockGetScheduleShiftMs,
