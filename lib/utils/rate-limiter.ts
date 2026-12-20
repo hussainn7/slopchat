@@ -339,6 +339,65 @@ export async function reserveNoticeSlot(instagramAccountId: string): Promise<boo
   return Array.isArray(result) && toScriptNumber(result[0]) === 1;
 }
 
+// One booking per comment: a comment's queued DM is owned by exactly one job.
+// Duplicate jobs for the same comment (webhook retries, polling) are dropped
+// instead of each taking a send slot.
+const CLAIM_BOOKING_SCRIPT = `
+local current = redis.call("GET", KEYS[1])
+if (not current) or current == ARGV[1] then
+  redis.call("SET", KEYS[1], ARGV[1], "PX", tonumber(ARGV[2]))
+  return 1
+end
+return 0
+`;
+
+function bookingKey(instagramAccountId: string, commentId: string): string {
+  return `rate:{${instagramAccountId}}:booked:${commentId}`;
+}
+
+/** Record that `bookingId` owns this comment's place in line. */
+export async function setCommentBooking(
+  instagramAccountId: string,
+  commentId: string,
+  bookingId: string,
+  ttlMs: number
+): Promise<void> {
+  await getRedis().set(
+    bookingKey(instagramAccountId, commentId),
+    bookingId,
+    "PX",
+    Math.max(60_000, Math.round(ttlMs))
+  );
+}
+
+/** Whether some job already holds a place in line for this comment. */
+export async function hasCommentBooking(
+  instagramAccountId: string,
+  commentId: string
+): Promise<boolean> {
+  return (await getRedis().exists(bookingKey(instagramAccountId, commentId))) === 1;
+}
+
+/**
+ * True if `bookingId` owns this comment's booking (claiming it when nobody
+ * does). False means another job owns it and this one is a duplicate.
+ */
+export async function holdsCommentBooking(
+  instagramAccountId: string,
+  commentId: string,
+  bookingId: string,
+  ttlMs: number = 2 * 60 * 60 * 1000
+): Promise<boolean> {
+  const result = await getRedis().eval(
+    CLAIM_BOOKING_SCRIPT,
+    1,
+    bookingKey(instagramAccountId, commentId),
+    bookingId,
+    Math.max(60_000, Math.round(ttlMs))
+  );
+  return toScriptNumber(result) === 1;
+}
+
 /**
  * Backwards-compatible helper for tests and admin scripts.
  * Prefer reserveDMSlot in workers.

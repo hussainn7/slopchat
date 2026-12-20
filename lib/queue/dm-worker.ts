@@ -1,4 +1,5 @@
 import { Worker, type Job } from "bullmq";
+import { randomUUID } from "node:crypto";
 import {
   getDMQueue,
   getRedisConnection,
@@ -32,11 +33,14 @@ import {
   getAccountCooldownMs,
   getBacklogMs,
   getScheduleShiftMs,
+  hasCommentBooking,
+  holdsCommentBooking,
   releaseDMSlot,
   reserveDMSlot,
   reserveNoticeSlot,
   scheduleSendSlot,
   setAccountCooldown,
+  setCommentBooking,
   withJitter,
 } from "@/lib/utils/rate-limiter";
 import {
@@ -126,6 +130,8 @@ async function deferCommentForRateLimit(
     });
     return false;
   }
+  // Enqueue first: if the log write fails afterwards the DM is still queued.
+  await deferJob(job, delayMs, extra);
   await prisma.dmLog.update({
     where,
     data: {
@@ -133,7 +139,6 @@ async function deferCommentForRateLimit(
       errorMessage: `${reason}; queued to send around ${resumeLabel(delayMs)}`,
     },
   });
-  await deferJob(job, delayMs, extra);
   console.log(
     `[DM Worker] Deferred comment ${commentId} by ${Math.round(delayMs / 60_000)}m (${reason})`
   );
@@ -159,9 +164,12 @@ async function queueCommentForSlot(
     scheduleSendSlot(account, minStartMs),
     getScheduleShiftMs(account),
   ]);
+  const bookingId = job.data.bookingId ?? randomUUID();
+  await setCommentBooking(account, commentId, bookingId, delayMs + 2 * 60 * 60 * 1000);
   const deferred = await deferCommentForRateLimit(job, automationId, commentId, delayMs, reason, dmPending, {
     slotAt: Date.now() + delayMs,
     shiftSeen: shift,
+    bookingId,
   });
   // null = not queued (Instagram's reply window would close first).
   return deferred ? delayMs : null;
@@ -217,9 +225,12 @@ async function requeueAfterPause(
     return;
   }
   const shift = await getScheduleShiftMs(job.data.instagramAccountId);
+  const bookingId = job.data.bookingId ?? String(job.id);
+  await setCommentBooking(job.data.instagramAccountId, commentId, bookingId, pauseMs + 2 * 60 * 60 * 1000);
   await deferCommentForRateLimit(job, automationId, commentId, pauseMs, reason, dmPending, {
     slotAt: Date.now() + pauseMs,
     shiftSeen: shift,
+    bookingId,
   });
 }
 
@@ -659,6 +670,21 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           errorMessage: null,
         },
       });
+    }
+
+    // One job per comment in line. A job that was booked but isn't the
+    // comment's owner is a duplicate (webhook retry / poll): drop it. An
+    // unbooked job for a comment already in line is dropped too.
+    if (job.data.slotAt !== undefined) {
+      const bookingId = job.data.bookingId ?? String(job.id);
+      if (!(await holdsCommentBooking(instagramAccountId, commentId, bookingId))) {
+        console.log(`[DM Worker] Dropping duplicate job ${job.id} for comment ${commentId}`);
+        return;
+      }
+      if (!job.data.bookingId) job.data.bookingId = bookingId;
+    } else if (await hasCommentBooking(instagramAccountId, commentId)) {
+      console.log(`[DM Worker] Comment ${commentId} already in line; dropping duplicate ${job.id}`);
+      return;
     }
 
     // A DM waiting in line keeps its place: if the account was paused after

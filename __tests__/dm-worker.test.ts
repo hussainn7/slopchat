@@ -20,6 +20,9 @@ const {
   mockGetScheduleShiftMs,
   mockReserveNoticeSlot,
   mockSendCommentReply,
+  mockHasCommentBooking,
+  mockHoldsCommentBooking,
+  mockSetCommentBooking,
   mockQueueAdd,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
@@ -61,6 +64,9 @@ const {
   mockGetScheduleShiftMs: vi.fn(),
   mockReserveNoticeSlot: vi.fn(),
   mockSendCommentReply: vi.fn(),
+  mockHasCommentBooking: vi.fn(),
+  mockHoldsCommentBooking: vi.fn(),
+  mockSetCommentBooking: vi.fn(),
   mockQueueAdd: vi.fn(),
   mockReserveWorkspaceDMSend: vi.fn(),
   mockReleaseWorkspaceDMReservation: vi.fn(),
@@ -125,6 +131,9 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
   getBacklogMs: mockGetBacklogMs,
   getScheduleShiftMs: mockGetScheduleShiftMs,
   reserveNoticeSlot: mockReserveNoticeSlot,
+  hasCommentBooking: mockHasCommentBooking,
+  holdsCommentBooking: mockHoldsCommentBooking,
+  setCommentBooking: mockSetCommentBooking,
   // No randomness in tests: deferred delays are exact.
   withJitter: (ms: number) => ms,
 }));
@@ -257,6 +266,9 @@ beforeEach(() => {
   mockGetScheduleShiftMs.mockResolvedValue(0);
   mockScheduleSendSlot.mockResolvedValue(1_200_000);
   mockReserveNoticeSlot.mockResolvedValue(true);
+  mockHasCommentBooking.mockResolvedValue(false);
+  mockHoldsCommentBooking.mockResolvedValue(true);
+  mockSetCommentBooking.mockResolvedValue(undefined);
   mockSendCommentReply.mockResolvedValue({ id: "reply_1" });
 
   mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
@@ -648,6 +660,49 @@ describe("DM Worker — Full Pipeline", () => {
     await processor(createMockJob());
 
     expect(mockSendCommentReply).not.toHaveBeenCalled();
+  });
+
+  it("should give a queued comment one booking, carried on the deferred job", async () => {
+    mockGetBacklogMs.mockResolvedValue(600_000);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSetCommentBooking).toHaveBeenCalledWith(
+      "ig_456",
+      "comment_555",
+      expect.any(String),
+      expect.any(Number)
+    );
+    const bookingId = mockSetCommentBooking.mock.calls[0][2];
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-comment",
+      expect.objectContaining({ bookingId }),
+      expect.anything()
+    );
+  });
+
+  it("should drop a new job for a comment that is already in line", async () => {
+    mockHasCommentBooking.mockResolvedValue(true);
+    mockGetBacklogMs.mockResolvedValue(600_000);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockScheduleSendSlot).not.toHaveBeenCalled();
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+  });
+
+  it("should drop a booked duplicate whose comment is owned by another job", async () => {
+    mockHoldsCommentBooking.mockResolvedValue(false);
+
+    const processor = getProcessor();
+    await processor(createMockJob({ ...mockJobData, slotAt: Date.now(), bookingId: "other" }));
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockQueueAdd).not.toHaveBeenCalled();
   });
 
   it("should send a DM whose booked turn has come, despite the backlog behind it", async () => {

@@ -31,8 +31,14 @@ import {
   getRecentMediaComments,
   getUserMedia,
   MetaApiError,
+  RateLimitError,
   type InstagramComment,
 } from "@/lib/meta/client";
+import {
+  getAccountCooldownMs,
+  getBacklogMs,
+  setAccountCooldown,
+} from "@/lib/utils/rate-limiter";
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 
@@ -52,6 +58,7 @@ interface SweepStat {
   alreadyReplied: number;
   enqueued: number;
   errors: string[];
+  rateLimited?: RateLimitError;
 }
 
 function errMessage(error: unknown): string {
@@ -88,7 +95,28 @@ export async function reconcileComments(): Promise<void> {
   const sinceMs = Date.now() - LOOKBACK_HOURS * 60 * 60 * 1000;
   const tokenCache = new Map<string, string | null>();
 
+  // Accounts to leave alone this sweep. Polling reads hundreds of comments per
+  // post and counts against the same Instagram allowance as the DMs, so it
+  // must stay quiet while the account is throttled (calls would keep Meta's
+  // limit maxed) or while DMs are already queued (webhooks are delivering
+  // plenty; polling would only re-queue comments that are already in line).
+  const skipAccount = new Map<string, string | null>();
+  const skipReason = async (instagramId: string): Promise<string | null> => {
+    if (!skipAccount.has(instagramId)) {
+      const [cooldownMs, backlogMs] = await Promise.all([
+        getAccountCooldownMs(instagramId).catch(() => 0),
+        getBacklogMs(instagramId).catch(() => 0),
+      ]);
+      skipAccount.set(
+        instagramId,
+        cooldownMs > 0 ? "paused by Instagram" : backlogMs > 0 ? "DMs queued" : null
+      );
+    }
+    return skipAccount.get(instagramId) ?? null;
+  };
+
   for (const automation of automations) {
+    if (await skipReason(automation.instagramAccount.instagramId)) continue;
     const stat = await sweepCampaign(automation, sinceMs, tokenCache).catch(
       (error): SweepStat => ({
         campaign: automation.name,
@@ -99,6 +127,14 @@ export async function reconcileComments(): Promise<void> {
         errors: [errMessage(error)],
       })
     );
+    if (stat.rateLimited) {
+      // Pause the account (shifts the DM line too) and stop polling it.
+      await setAccountCooldown(
+        automation.instagramAccount.instagramId,
+        stat.rateLimited.retryAfterMs
+      ).catch(() => {});
+      skipAccount.set(automation.instagramAccount.instagramId, "paused by Instagram");
+    }
     await recordSweep(automation.workspaceId, stat);
   }
 }
@@ -161,6 +197,7 @@ async function sweepCampaign(
       mediaIds.push(...media.map((m) => m.id));
     } catch (error) {
       stat.errors.push(`Media list: ${errMessage(error)}`);
+      if (error instanceof RateLimitError) stat.rateLimited = error;
     }
   }
   if (mediaIds.length === 0) return stat;
@@ -173,6 +210,10 @@ async function sweepCampaign(
       comments = await getRecentMediaComments(accessToken, mediaId, sinceMs);
     } catch (error) {
       stat.errors.push(`Comments ${mediaId}: ${errMessage(error)}`);
+      if (error instanceof RateLimitError) {
+        stat.rateLimited = error;
+        break;
+      }
       continue;
     }
 
@@ -206,13 +247,18 @@ async function sweepCampaign(
     // enough — the reply still has to land); otherwise a SENT DM is enough. This
     // is what lets a comment whose DM sent but whose public reply failed come
     // back and retry the reply.
+    // PENDING counts as handled too: that comment is already waiting in the
+    // DM line, and re-queuing it would only add a duplicate job.
     const handled = await prisma.dmLog.findMany({
       where: {
         automationId: automation.id,
         commentId: { in: needsAction.map((c) => c.id) },
-        ...(automation.publicReplyEnabled
-          ? { publicReplySentAt: { not: null } }
-          : { status: "SENT" }),
+        OR: [
+          { status: "PENDING" },
+          automation.publicReplyEnabled
+            ? { publicReplySentAt: { not: null } }
+            : { status: "SENT" },
+        ],
       },
       select: { commentId: true },
     });
@@ -260,7 +306,15 @@ async function recordSweep(
         source: "SYSTEM",
         level: stat.errors.length > 0 ? "WARNING" : "INFO",
         message: `Comment sweep "${stat.campaign}" [${stat.keywords}]: ${stat.enqueued} enqueued, ${stat.matched} matched, ${stat.alreadyReplied} already replied`,
-        payload: { ...stat },
+        payload: {
+          campaign: stat.campaign,
+          keywords: stat.keywords,
+          matched: stat.matched,
+          alreadyReplied: stat.alreadyReplied,
+          enqueued: stat.enqueued,
+          errors: stat.errors,
+          rateLimited: Boolean(stat.rateLimited),
+        },
       },
     })
     .catch(() => {});

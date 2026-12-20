@@ -48,6 +48,8 @@ export interface DeferrableJob {
   // time, and the schedule shift (pause time) already applied to it.
   slotAt?: number;
   shiftSeen?: number;
+  // Which booking this job holds; duplicates of the comment are dropped.
+  bookingId?: string;
 }
 
 export interface ProcessCommentJob extends DeferrableJob {
