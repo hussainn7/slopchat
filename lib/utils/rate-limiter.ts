@@ -30,7 +30,7 @@ const REQUEUE_DELAY_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_REQUEUE_ATTEMPTS = 3;
 // How long to pause an account after Meta throttles it, when Meta doesn't say:
 // escalates with consecutive failed pauses, resets after a successful send.
-const COOLDOWN_LADDER_MS = [15 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
+const COOLDOWN_LADDER_MS = [5 * 60 * 1000, 10 * 60 * 1000];
 const DEFAULT_COOLDOWN_MS = COOLDOWN_LADDER_MS[COOLDOWN_LADDER_MS.length - 1];
 // Spread deferred sends over this window so a reset isn't a thundering herd.
 const REQUEUE_JITTER_MS = 10 * 60 * 1000;
