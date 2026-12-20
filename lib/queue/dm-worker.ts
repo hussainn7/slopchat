@@ -1755,33 +1755,35 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
  * throttles this send), re-run the job after the cooldown instead of failing.
  * Comment jobs handle this inline so their DmLog shows the expected send time.
  */
+/** Back-off for a throttled DM in an open conversation. */
+const DM_RETRY_MS = 2 * 60_000;
+
 async function runWhenAccountReady(
   job: Job<DmQueueJob>,
   run: () => Promise<void>
 ): Promise<void> {
+  // These are ordinary DMs inside an open conversation (button taps, follow-ups,
+  // DM keywords). Meta's comment-reply throttle doesn't apply to them, so they
+  // don't wait for the comment pause, and a throttle here doesn't pause the
+  // comment queue either: just this job backs off.
   const { instagramAccountId } = job.data;
   const expired = () => Date.now() - firstSeenAt(job) > MESSAGING_WINDOW_MS;
-
-  const cooldownMs = await getAccountCooldownMs(instagramAccountId);
-  if (cooldownMs > 0) {
-    if (expired()) {
-      console.warn(`[DM Worker] Dropping ${job.id}: messaging window closed while rate limited`);
-      return;
-    }
-    await deferJob(job, withJitter(cooldownMs));
-    return;
-  }
 
   try {
     await run();
   } catch (error) {
     if (!(error instanceof RateLimitError)) throw error;
-    const ms = await pauseAccount(instagramAccountId, error);
+    await recordThrottle(instagramAccountId, {
+      ...(error.details ?? { code: error.code }),
+      message: error.message,
+      kind: job.name,
+      pausedMs: 0,
+    }).catch(() => {});
     if (expired()) {
       console.warn(`[DM Worker] Dropping ${job.id}: messaging window closed while rate limited`);
       return;
     }
-    await deferJob(job, withJitter(ms));
+    await deferJob(job, withJitter(error.retryAfterMs ?? DM_RETRY_MS));
   }
 }
 

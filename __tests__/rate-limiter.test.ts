@@ -7,7 +7,9 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { mockGet, mockEval, mockDel, mockPttl } = vi.hoisted(() => ({
+const { mockGet, mockEval, mockDel, mockPttl, mockSet, mockExists } = vi.hoisted(() => ({
+  mockSet: vi.fn(),
+  mockExists: vi.fn(),
   mockGet: vi.fn(),
   mockEval: vi.fn(),
   mockDel: vi.fn(),
@@ -22,6 +24,8 @@ vi.mock("ioredis", () => {
     this.eval = mockEval;
     this.del = mockDel;
     this.pttl = mockPttl;
+    this.set = mockSet;
+    this.exists = mockExists;
     return this;
   });
   return { default: MockRedis };
@@ -30,6 +34,7 @@ vi.mock("ioredis", () => {
 vi.stubEnv("REDIS_URL", "redis://localhost:6379");
 
 import {
+  acquireSendPermit,
   checkRateLimit,
   incrementDMCounter,
   reserveDMSlot,
@@ -214,5 +219,29 @@ describe("send schedule", () => {
     expect(await getBacklogMs("account_123")).toBe(0);
     mockGet.mockResolvedValue(String(Date.now() + 30_000));
     expect(await getBacklogMs("account_123")).toBeGreaterThan(25_000);
+  });
+
+  describe("acquireSendPermit", () => {
+    it("lets one probe through during probation", async () => {
+      mockExists.mockResolvedValue(1);
+      mockSet.mockResolvedValueOnce("OK").mockResolvedValueOnce(null);
+      expect(await acquireSendPermit("acct")).toBe(true);
+      expect(await acquireSendPermit("acct")).toBe(false);
+      expect(mockSet).toHaveBeenCalledWith("rate:{acct}:probe", "1", "PX", 120_000, "NX");
+    });
+
+    it("spaces sends by the pace outside probation, so piled-up jobs can't burst", async () => {
+      mockExists.mockResolvedValue(0);
+      mockSet.mockResolvedValueOnce("OK").mockResolvedValueOnce(null);
+      expect(await acquireSendPermit("acct")).toBe(true);
+      expect(await acquireSendPermit("acct")).toBe(false);
+      expect(mockSet).toHaveBeenCalledWith(
+        "rate:{acct}:gap",
+        "1",
+        "PX",
+        SEND_INTERVAL_MS,
+        "NX"
+      );
+    });
   });
 });

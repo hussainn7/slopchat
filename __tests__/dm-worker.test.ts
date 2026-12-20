@@ -914,11 +914,33 @@ describe("DM Worker — Full Pipeline", () => {
     const processor = getProcessor();
     await processor(createMockPostbackJob());
 
-    expect(mockSetAccountCooldown).toHaveBeenCalledWith("ig_456", 1_800_000);
+    // A DM throttle backs off this job only; it doesn't pause comment replies.
+    expect(mockSetAccountCooldown).not.toHaveBeenCalled();
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "process-postback",
       expect.objectContaining({ payload: "reveal:auto_789", deferrals: 1 }),
       expect.objectContaining({ delay: 1_800_000 })
+    );
+  });
+
+  it("should deliver a button-tap reveal while comment replies are paused", async () => {
+    mockGetAccountCooldownMs.mockResolvedValue(900_000);
+    mockPrisma.automation.findFirst.mockResolvedValue({
+      ...mockAutomation,
+      requireFollow: false,
+    });
+
+    const processor = getProcessor();
+    await processor(createMockPostbackJob());
+
+    const sent =
+      mockSendDirectMessage.mock.calls.length +
+      mockSendDirectMessageWithLinkButton.mock.calls.length;
+    expect(sent).toBe(1);
+    expect(mockQueueAdd).not.toHaveBeenCalledWith(
+      "process-postback",
+      expect.anything(),
+      expect.anything()
     );
   });
 

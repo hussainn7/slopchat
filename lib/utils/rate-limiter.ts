@@ -308,8 +308,14 @@ export async function setAccountCooldown(
  */
 export async function acquireSendPermit(instagramAccountId: string): Promise<boolean> {
   const redis = getRedis();
-  if (!(await redis.exists(`rate:{${instagramAccountId}}:probation`))) return true;
-  const ok = await redis.set(`rate:{${instagramAccountId}}:probe`, "1", "PX", 120_000, "NX");
+  if (await redis.exists(`rate:{${instagramAccountId}}:probation`)) {
+    const ok = await redis.set(`rate:{${instagramAccountId}}:probe`, "1", "PX", 120_000, "NX");
+    return ok === "OK";
+  }
+  // Outside probation, still never fire comment replies faster than the pace:
+  // jobs whose slots piled up (e.g. after a pause) would otherwise burst out
+  // together, and a burst of refusals keeps Meta's throttle going.
+  const ok = await redis.set(`rate:{${instagramAccountId}}:gap`, "1", "PX", SEND_INTERVAL_MS, "NX");
   return ok === "OK";
 }
 
