@@ -125,8 +125,9 @@ if fresh then
   local strikes = redis.call("INCR", KEYS[4])
   redis.call("PEXPIRE", KEYS[4], 21600000)
   if wanted <= 0 then
-    local ladder = { tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6]) }
-    wanted = ladder[math.min(strikes, 3)]
+    -- ARGV[4..] is the ladder, any length; past its end, stay on the last step.
+    local steps = #ARGV - 3
+    wanted = tonumber(ARGV[3 + math.min(strikes, steps)])
   end
 end
 if wanted <= 0 or (not fresh and wanted <= existing) then
