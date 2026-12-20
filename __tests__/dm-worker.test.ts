@@ -26,6 +26,7 @@ const {
   mockLockRecipient,
   mockUnlockRecipient,
   mockAcquireSendPermit,
+  mockScheduleRetrySlot,
   mockPausePublicReplies,
   mockPublicRepliesPaused,
   mockMarkSendSucceeded,
@@ -78,6 +79,7 @@ const {
   mockLockRecipient: vi.fn(),
   mockUnlockRecipient: vi.fn(),
   mockAcquireSendPermit: vi.fn(),
+  mockScheduleRetrySlot: vi.fn(),
   mockPausePublicReplies: vi.fn(),
   mockPublicRepliesPaused: vi.fn(),
   mockMarkSendSucceeded: vi.fn(),
@@ -153,6 +155,7 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
   lockRecipient: mockLockRecipient,
   unlockRecipient: mockUnlockRecipient,
   acquireSendPermit: mockAcquireSendPermit,
+  scheduleRetrySlot: mockScheduleRetrySlot,
   pausePublicReplies: mockPausePublicReplies,
   publicRepliesPaused: mockPublicRepliesPaused,
   markSendSucceeded: mockMarkSendSucceeded,
@@ -295,6 +298,7 @@ beforeEach(() => {
   mockLockRecipient.mockResolvedValue(true);
   mockUnlockRecipient.mockResolvedValue(undefined);
   mockAcquireSendPermit.mockResolvedValue(true);
+  mockScheduleRetrySlot.mockResolvedValue(7_600);
   mockPausePublicReplies.mockResolvedValue(undefined);
   mockPublicRepliesPaused.mockResolvedValue(false);
   mockMarkSendSucceeded.mockResolvedValue(undefined);
@@ -891,7 +895,7 @@ describe("DM Worker — Full Pipeline", () => {
       expect(mockQueueAdd).toHaveBeenCalledWith(
         "process-comment",
         expect.anything(),
-        expect.objectContaining({ delay: 30_000 })
+        expect.objectContaining({ delay: 7_600 })
       );
     });
 

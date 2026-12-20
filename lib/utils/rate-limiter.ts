@@ -361,6 +361,29 @@ export async function getAccountCooldownMs(
 }
 
 /**
+ * A due job that couldn't send yet (another send just went, or a test DM is
+ * out) gets its own retry time, one per send interval, instead of everyone
+ * re-checking every few seconds. Keeps Redis/DB churn proportional to what
+ * can actually be sent. Returns the delay from now.
+ */
+export async function scheduleRetrySlot(
+  instagramAccountId: string,
+  minStartMs: number = 0
+): Promise<number> {
+  const now = Date.now();
+  const result = await getRedis().eval(
+    SCHEDULE_SLOT_SCRIPT,
+    1,
+    `rate:{${instagramAccountId}}:retry`,
+    now,
+    Math.round(minStartMs),
+    SEND_INTERVAL_MS,
+    60 * 60 * 1000
+  );
+  return Math.max(SEND_INTERVAL_MS, toScriptNumber(result) - now);
+}
+
+/**
  * Book the next free send time for an account (never before `minStartMs`).
  * Returns the delay from now, 0 if it can go right away.
  */

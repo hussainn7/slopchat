@@ -31,6 +31,7 @@ import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 import {
   acquireSendPermit,
+  scheduleRetrySlot,
   pausePublicReplies,
   publicRepliesPaused,
   markSendSucceeded,
@@ -1034,7 +1035,8 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     if (!(await acquireSendPermit(instagramAccountId))) {
       await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
       await releaseDMSlot(instagramAccountId).catch(() => {});
-      await deferJob(job, 30_000);
+      // Take a turn in line rather than polling every few seconds.
+      await deferJob(job, await scheduleRetrySlot(instagramAccountId));
       return;
     }
     if (!(await lockRecipient(instagramAccountId, automation.id, commenterId))) {
