@@ -146,18 +146,23 @@ describe("account cooldown", () => {
     expect(await getAccountCooldownMs("account_123")).toBe(0);
   });
 
-  it("defaults to the full cooldown when Meta gives no wait time", async () => {
-    mockEval.mockResolvedValue(DEFAULT_COOLDOWN_MS);
+  it("escalates 15/30/60m when Meta gives no wait time", async () => {
+    mockEval.mockResolvedValue(15 * 60_000);
     await setAccountCooldown("account_123");
     expect(mockEval).toHaveBeenCalledWith(
       expect.any(String),
-      3,
+      5,
       "rate:{account_123}:cooldown",
       "rate:{account_123}:next",
       "rate:{account_123}:shift",
-      DEFAULT_COOLDOWN_MS,
+      "rate:{account_123}:strikes",
+      "rate:{account_123}:probation",
+      0,
       expect.any(Number),
-      expect.any(Number)
+      expect.any(Number),
+      15 * 60_000,
+      30 * 60_000,
+      DEFAULT_COOLDOWN_MS
     );
   });
 

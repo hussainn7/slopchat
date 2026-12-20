@@ -30,6 +30,9 @@ import {
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 import {
+  acquireSendPermit,
+  markSendSucceeded,
+  releaseSendPermit,
   getAccountCooldownMs,
   getBacklogMs,
   getScheduleShiftMs,
@@ -226,12 +229,19 @@ async function alreadyContacted(
   commentId: string,
   includeQueued: boolean
 ): Promise<string | null> {
+  // Evidence they were already messaged: a SENT log, any recorded send time,
+  // or Instagram refusing a private reply because one was already delivered
+  // for that comment (a DM that went out but wasn't logged as SENT).
   const sent = await prisma.dmLog.findFirst({
     where: {
       automationId,
       commenterId,
-      status: "SENT",
       commentId: { not: commentId },
+      OR: [
+        { status: "SENT" },
+        { dmSentAt: { not: null } },
+        { errorMessage: { contains: "invalid for a private reply" } },
+      ],
     },
     select: { commentId: true },
   });
@@ -1004,7 +1014,15 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       await skipAsContacted(automation.id, commentId, contactedNow);
       continue;
     }
+    // Right after a pause only one test DM goes first; the rest wait for it.
+    if (!(await acquireSendPermit(instagramAccountId))) {
+      await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
+      await releaseDMSlot(instagramAccountId).catch(() => {});
+      await deferJob(job, 30_000);
+      return;
+    }
     if (!(await lockRecipient(instagramAccountId, automation.id, commenterId))) {
+      await releaseSendPermit(instagramAccountId).catch(() => {});
       // Another comment of theirs is mid-send; look again in a minute (it will
       // then see that DM as SENT and skip).
       await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
@@ -1146,6 +1164,8 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           errorMessage: null,
         },
       });
+      // Got through: the account isn't throttled, open the line back up.
+      await markSendSucceeded(instagramAccountId).catch(() => {});
     } catch (error) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
@@ -1155,6 +1175,11 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       // and let this person's other comment (if any) try.
       await releaseDMSlot(instagramAccountId).catch(() => {});
       await unlockRecipient(instagramAccountId, automation.id, commenterId).catch(() => {});
+      // A non-throttle failure says nothing about the limit: let the next DM
+      // try. (A throttle sets a new pause below, which keeps probation on.)
+      if (!(error instanceof RateLimitError)) {
+        await releaseSendPermit(instagramAccountId).catch(() => {});
+      }
 
       if (error instanceof RateLimitError) {
         const ms = await pauseAccount(instagramAccountId, error);

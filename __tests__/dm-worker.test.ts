@@ -25,6 +25,9 @@ const {
   mockSetCommentBooking,
   mockLockRecipient,
   mockUnlockRecipient,
+  mockAcquireSendPermit,
+  mockMarkSendSucceeded,
+  mockReleaseSendPermit,
   mockQueueAdd,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
@@ -72,6 +75,9 @@ const {
   mockSetCommentBooking: vi.fn(),
   mockLockRecipient: vi.fn(),
   mockUnlockRecipient: vi.fn(),
+  mockAcquireSendPermit: vi.fn(),
+  mockMarkSendSucceeded: vi.fn(),
+  mockReleaseSendPermit: vi.fn(),
   mockQueueAdd: vi.fn(),
   mockReserveWorkspaceDMSend: vi.fn(),
   mockReleaseWorkspaceDMReservation: vi.fn(),
@@ -141,6 +147,9 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
   setCommentBooking: mockSetCommentBooking,
   lockRecipient: mockLockRecipient,
   unlockRecipient: mockUnlockRecipient,
+  acquireSendPermit: mockAcquireSendPermit,
+  markSendSucceeded: mockMarkSendSucceeded,
+  releaseSendPermit: mockReleaseSendPermit,
   // No randomness in tests: deferred delays are exact.
   withJitter: (ms: number) => ms,
 }));
@@ -278,6 +287,9 @@ beforeEach(() => {
   mockSetCommentBooking.mockResolvedValue(undefined);
   mockLockRecipient.mockResolvedValue(true);
   mockUnlockRecipient.mockResolvedValue(undefined);
+  mockAcquireSendPermit.mockResolvedValue(true);
+  mockMarkSendSucceeded.mockResolvedValue(undefined);
+  mockReleaseSendPermit.mockResolvedValue(undefined);
   mockPrisma.dmLog.findMany.mockResolvedValue([]);
   mockSendCommentReply.mockResolvedValue({ id: "reply_1" });
 
@@ -290,8 +302,10 @@ beforeEach(() => {
   // latter should resolve by default, or every comment would look like a
   // duplicate of an already-answered one.
   mockPrisma.dmLog.findFirst.mockImplementation(
-    async (args: { where?: { status?: string } } = {}) =>
-      args.where?.status === "SENT" ? null : { commenterName: "commenter_user" }
+    async (args: { where?: { status?: string; OR?: unknown } } = {}) =>
+      args.where?.status === "SENT" || args.where?.OR
+        ? null
+        : { commenterName: "commenter_user" }
   );
   mockPrisma.dmLog.upsert.mockResolvedValue({});
   mockPrisma.dmLog.update.mockResolvedValue({});
@@ -723,7 +737,7 @@ describe("DM Worker — Full Pipeline", () => {
         async (args: { where?: Record<string, unknown> } = {}) =>
           args.where?.commenterId === "commenter_999" &&
           args.where?.automationId === "auto_789" &&
-          args.where?.status === "SENT"
+          (args.where?.status === "SENT" || Array.isArray(args.where?.OR))
             ? { commentId: "earlier_comment" }
             : null
       );
@@ -805,6 +819,44 @@ describe("DM Worker — Full Pipeline", () => {
         expect.anything(),
         expect.objectContaining({ delay: 60_000 })
       );
+    });
+
+    it("counts 'already got a private reply' errors on another comment as messaged", async () => {
+      mockPrisma.dmLog.findFirst.mockImplementation(
+        async (args: { where?: { OR?: unknown[]; commenterId?: string } } = {}) =>
+          args.where?.commenterId === "commenter_999" &&
+          JSON.stringify(args.where?.OR ?? []).includes("invalid for a private reply")
+            ? { commentId: "earlier_comment" }
+            : null
+      );
+
+      const processor = getProcessor();
+      await processor(createMockJob());
+
+      expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    });
+
+    it("after a pause, waits for the single test DM instead of sending", async () => {
+      mockAcquireSendPermit.mockResolvedValue(false);
+
+      const processor = getProcessor();
+      await processor(createMockJob());
+
+      expect(mockSendPrivateReply).not.toHaveBeenCalled();
+      expect(mockReleaseDMSlot).toHaveBeenCalledWith("ig_456");
+      expect(mockQueueAdd).toHaveBeenCalledWith(
+        "process-comment",
+        expect.anything(),
+        expect.objectContaining({ delay: 30_000 })
+      );
+    });
+
+    it("reopens the line after a DM gets through", async () => {
+      const processor = getProcessor();
+      await processor(createMockJob());
+
+      expect(mockSendPrivateReply).toHaveBeenCalled();
+      expect(mockMarkSendSucceeded).toHaveBeenCalledWith("ig_456");
     });
 
     it("releases the person lock when the send fails", async () => {
@@ -1260,10 +1312,10 @@ describe("DM Worker — Full Pipeline", () => {
 describe("DM Worker — one private reply per comment", () => {
   it("should skip a campaign when another already used the comment's private reply", async () => {
     mockPrisma.dmLog.findFirst.mockImplementation(
-      async (args: { where?: { status?: string; commentId?: unknown } } = {}) =>
+      async (args: { where?: { status?: string; commentId?: unknown; OR?: unknown } } = {}) =>
         args.where?.status === "SENT" && args.where?.commentId === "comment_555"
           ? { automation: { name: "openreply 1" } }
-          : args.where?.status === "SENT"
+          : args.where?.status === "SENT" || args.where?.OR
             ? null
             : { commenterName: "commenter_user" }
     );
@@ -1376,10 +1428,9 @@ describe("DM Worker — DM keyword trigger", () => {
     );
 
     const processor = getProcessor();
-    await processor({
-      ...createMockMessageJob({ deferrals: 1, firstSeenAt: Date.now() - 3_600_000 }),
-      timestamp: Date.now(),
-    });
+    await processor(
+      createMockMessageJob({ deferrals: 1, firstSeenAt: Date.now() - 3_600_000 })
+    );
 
     expect(mockSendDirectMessage).not.toHaveBeenCalled();
     expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();

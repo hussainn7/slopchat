@@ -28,8 +28,10 @@ const REQUEUE_DELAY_MS = 30 * 60 * 1000; // 30 minutes
 // Kept for backwards compatibility with checkRateLimit callers. The worker no
 // longer gives up after N requeues — a rate-limited DM waits for the reset.
 const MAX_REQUEUE_ATTEMPTS = 3;
-// How long to pause an account after Meta throttles it, when Meta doesn't say.
-const DEFAULT_COOLDOWN_MS = 60 * 60 * 1000;
+// How long to pause an account after Meta throttles it, when Meta doesn't say:
+// escalates with consecutive failed pauses, resets after a successful send.
+const COOLDOWN_LADDER_MS = [15 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
+const DEFAULT_COOLDOWN_MS = COOLDOWN_LADDER_MS[COOLDOWN_LADDER_MS.length - 1];
 // Spread deferred sends over this window so a reset isn't a thundering herd.
 const REQUEUE_JITTER_MS = 10 * 60 * 1000;
 // Backlogged DMs go out one per interval, paced 5% under the hourly cap so a
@@ -101,22 +103,38 @@ redis.call("SET", KEYS[1], string.format("%.0f", slot + interval), "PX", keyTtl)
 return string.format("%.0f", slot)
 `;
 
-// Extend (never shorten) an account's cooldown. When a NEW pause starts, push
-// the whole schedule back by its length: "next free" moves, and the shift
-// counter grows so every already-scheduled DM shifts by the same amount when
-// it wakes — order and spacing are kept, nobody loses their place.
-// KEYS[1] = rate:{acct}:cooldown, KEYS[2] = rate:{acct}:next,
-// KEYS[3] = rate:{acct}:shift
+// Start or extend an account's pause. A NEW pause:
+//  - lasts what Meta said (ARGV[1] > 0), else escalates 15m -> 30m -> 60m by
+//    how many pauses in a row failed (strikes reset on a successful send);
+//  - pushes the whole schedule back by its length ("next free" moves and the
+//    shift counter grows, so queued DMs keep their order and spacing);
+//  - puts the account on probation: after it, one test DM goes first.
+// Concurrent 613s while already paused don't stack strikes or shifts.
+// KEYS: cooldown, next, shift, strikes, probation
 const SET_COOLDOWN_SCRIPT = `
 local existing = redis.call("PTTL", KEYS[1])
-local wanted = tonumber(ARGV[1])
+local explicit = tonumber(ARGV[1])
 local now = tonumber(ARGV[2])
 local keyTtl = tonumber(ARGV[3])
-if existing >= wanted then
+if existing > 0 and explicit <= existing then
   return existing
 end
-redis.call("SET", KEYS[1], ARGV[1], "PX", wanted)
-if existing <= 0 then
+local wanted = explicit
+local fresh = existing <= 0
+if fresh then
+  local strikes = redis.call("INCR", KEYS[4])
+  redis.call("PEXPIRE", KEYS[4], 21600000)
+  if wanted <= 0 then
+    local ladder = { tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6]) }
+    wanted = ladder[math.min(strikes, 3)]
+  end
+end
+if wanted <= 0 or (not fresh and wanted <= existing) then
+  return existing
+end
+redis.call("SET", KEYS[1], string.format("%.0f", wanted), "PX", wanted)
+redis.call("SET", KEYS[5], "1", "PX", 86400000)
+if fresh then
   redis.call("INCRBY", KEYS[3], wanted)
   redis.call("PEXPIRE", KEYS[3], keyTtl)
   local stored = tonumber(redis.call("GET", KEYS[2]) or "0")
@@ -262,20 +280,51 @@ export async function releaseDMSlot(instagramAccountId: string): Promise<void> {
  */
 export async function setAccountCooldown(
   instagramAccountId: string,
-  durationMs: number = DEFAULT_COOLDOWN_MS
+  // Meta's stated wait, if any. Undefined = escalate 15m -> 30m -> 60m.
+  durationMs?: number
 ): Promise<number> {
-  const ms = Math.max(60_000, Math.round(durationMs));
+  const explicit =
+    durationMs && durationMs > 0 ? Math.max(60_000, Math.round(durationMs)) : 0;
   const result = await getRedis().eval(
     SET_COOLDOWN_SCRIPT,
-    3,
+    5,
     `rate:{${instagramAccountId}}:cooldown`,
     `rate:{${instagramAccountId}}:next`,
     `rate:{${instagramAccountId}}:shift`,
-    ms,
+    `rate:{${instagramAccountId}}:strikes`,
+    `rate:{${instagramAccountId}}:probation`,
+    explicit,
     Date.now(),
-    SCHEDULE_KEY_TTL_MS
+    SCHEDULE_KEY_TTL_MS,
+    ...COOLDOWN_LADDER_MS
   );
   return toScriptNumber(result);
+}
+
+/**
+ * After a pause, only one DM at a time may try until one gets through, so a
+ * still-throttled account costs one failed call instead of a burst. Returns
+ * true when this job may send now.
+ */
+export async function acquireSendPermit(instagramAccountId: string): Promise<boolean> {
+  const redis = getRedis();
+  if (!(await redis.exists(`rate:{${instagramAccountId}}:probation`))) return true;
+  const ok = await redis.set(`rate:{${instagramAccountId}}:probe`, "1", "PX", 120_000, "NX");
+  return ok === "OK";
+}
+
+/** A DM went through: end probation and reset the pause escalation. */
+export async function markSendSucceeded(instagramAccountId: string): Promise<void> {
+  await getRedis().del(
+    `rate:{${instagramAccountId}}:probation`,
+    `rate:{${instagramAccountId}}:probe`,
+    `rate:{${instagramAccountId}}:strikes`
+  );
+}
+
+/** The probe failed for a non-throttle reason: let the next DM probe. */
+export async function releaseSendPermit(instagramAccountId: string): Promise<void> {
+  await getRedis().del(`rate:{${instagramAccountId}}:probe`);
 }
 
 /** Milliseconds left on an account's cooldown, or 0 when it may send. */
@@ -469,6 +518,7 @@ export {
   REQUEUE_DELAY_MS,
   MAX_REQUEUE_ATTEMPTS,
   DEFAULT_COOLDOWN_MS,
+  COOLDOWN_LADDER_MS,
   REQUEUE_JITTER_MS,
   SEND_INTERVAL_MS,
 };
