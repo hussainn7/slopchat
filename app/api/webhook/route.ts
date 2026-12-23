@@ -9,9 +9,25 @@ import {
   verifyWebhookSignature,
 } from "@/lib/meta/webhook";
 import { MESSAGE_JOB_NAME, POSTBACK_JOB_NAME } from "@/lib/queue/client";
+import { handlePostbackDirect } from "@/lib/queue/dm-worker";
 import { Prisma } from "@/app/generated/prisma/client";
 
 const OPENING_DM_READ_FALLBACK_DELAY_MS = 5 * 60 * 1000;
+const QUEUE_ADD_TIMEOUT_MS = 4_000;
+
+// Errors that mean Redis/the queue is unavailable (not a bug in the payload).
+// Includes Upstash's "database has been suspended" budget error.
+const QUEUE_DOWN =
+  /redis|ECONN|ETIMEDOUT|ENOTFOUND|Connection is closed|Stream isn't writeable|command timed out|connect E|suspended|budget|max requests|queue add timed out/i;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(new Error("queue add timed out")), ms)
+    ),
+  ]);
+}
 
 export async function GET(request: NextRequest) {
   const searchParams = request.nextUrl.searchParams;
@@ -78,6 +94,50 @@ export async function POST(request: NextRequest) {
     },
   });
 
+  // Button taps from opening DMs → deliver the reveal message. Handled before
+  // anything else, and answered directly when the queue is down, so a tap
+  // never goes unanswered because Redis is unavailable.
+  try {
+    const postbackEvents = parsePostbackEvents(
+      payload as Parameters<typeof parsePostbackEvents>[0]
+    );
+
+    for (const event of postbackEvents) {
+      const data = {
+        instagramAccountId: event.instagramAccountId,
+        userId: event.userId,
+        payload: event.payload,
+        mid: event.mid,
+      };
+      try {
+        await withTimeout(
+          getDMQueue().add(POSTBACK_JOB_NAME, data, {
+            // BullMQ forbids ":" in custom job ids, and the payload is
+            // "reveal:<id>", so build with underscores and strip any colons.
+            jobId: `postback_${event.instagramAccountId}_${event.userId}_${(
+              event.mid ?? event.payload
+            ).replace(/:/g, "_")}`,
+          }),
+          QUEUE_ADD_TIMEOUT_MS
+        );
+      } catch (queueError) {
+        const msg = queueError instanceof Error ? queueError.message : String(queueError);
+        if (!QUEUE_DOWN.test(msg)) throw queueError;
+        await handlePostbackDirect(data);
+      }
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.error("[Webhook] Button tap not handled:", message);
+    await prisma.webhookEvent
+      .update({
+        where: { id: webhookEvent.id },
+        data: { status: "FAILED", errorMessage: `postback: ${message}`, processedAt: new Date() },
+      })
+      .catch(() => {});
+    return NextResponse.json({ success: true, deferred: true }, { status: 200 });
+  }
+
   try {
     const commentEvents = parseCommentEvents(
       payload as Parameters<typeof parseCommentEvents>[0]
@@ -112,30 +172,6 @@ export async function POST(request: NextRequest) {
           data: { workspaceId: account.workspaceId },
         });
       }
-    }
-
-    // Button taps from opening DMs → deliver the reveal message.
-    const postbackEvents = parsePostbackEvents(
-      payload as Parameters<typeof parsePostbackEvents>[0]
-    );
-
-    for (const event of postbackEvents) {
-      await queue.add(
-        POSTBACK_JOB_NAME,
-        {
-          instagramAccountId: event.instagramAccountId,
-          userId: event.userId,
-          payload: event.payload,
-          mid: event.mid,
-        },
-        {
-          // BullMQ forbids ":" in custom job ids, and the payload is
-          // "reveal:<id>", so build with underscores and strip any colons.
-          jobId: `postback_${event.instagramAccountId}_${event.userId}_${(
-            event.mid ?? event.payload
-          ).replace(/:/g, "_")}`,
-        }
-      );
     }
 
     // Inbound DMs → keyword-triggered autoreply.
@@ -240,10 +276,7 @@ export async function POST(request: NextRequest) {
     const message = error instanceof Error ? error.message : "Unknown error";
     // Keep PENDING when Redis/queue is the failure so the worker can drain the
     // payload later. Only mark FAILED for real parse/processing bugs.
-    const redisish =
-      /redis|ECONN|ETIMEDOUT|ENOTFOUND|Connection is closed|Stream isn't writeable|command timed out|connect E/i.test(
-        message
-      );
+    const redisish = QUEUE_DOWN.test(message);
     if (!redisish) {
       await prisma.webhookEvent.update({
         where: { id: webhookEvent.id },

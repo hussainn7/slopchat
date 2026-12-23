@@ -196,7 +196,11 @@ vi.mock("bullmq", () => {
   };
 });
 
-import { createDMWorker, isAfterCommentDmCutoff } from "../lib/queue/dm-worker";
+import {
+  commentDmsPaused,
+  createDMWorker,
+  isAfterCommentDmCutoff,
+} from "../lib/queue/dm-worker";
 import { RateLimitError } from "@/lib/meta/client";
 
 const usagePeriodStart = new Date("2026-05-01T00:00:00.000Z");
@@ -283,6 +287,7 @@ function createMockPostbackJob(
 beforeEach(() => {
   vi.clearAllMocks();
   process.env.COMMENT_DM_CUTOFF = "off";
+  process.env.COMMENT_DMS_PAUSED = "off";
 
   mockGetAccountCooldownMs.mockResolvedValue(0);
   mockSetAccountCooldown.mockImplementation(
@@ -1709,5 +1714,31 @@ describe("DM Worker — hand-off cutoff", () => {
     expect(isAfterCommentDmCutoff(new Date("2026-12-20T18:00:00Z"))).toBe(true);
     process.env.COMMENT_DM_CUTOFF = "off";
     expect(isAfterCommentDmCutoff(new Date("2030-01-01T00:00:00Z"))).toBe(false);
+  });
+});
+
+describe("DM Worker — comment DM pause", () => {
+  it("is on unless COMMENT_DMS_PAUSED turns it off", () => {
+    delete process.env.COMMENT_DMS_PAUSED;
+    expect(commentDmsPaused()).toBe(true);
+    process.env.COMMENT_DMS_PAUSED = "off";
+    expect(commentDmsPaused()).toBe(false);
+  });
+
+  it("sends no comment DM while paused but still answers button taps", async () => {
+    process.env.COMMENT_DMS_PAUSED = "on";
+    const processor = getProcessor();
+    await processor(createMockJob());
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+    expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
+
+    mockPrisma.automation.findFirst.mockResolvedValue({ ...mockAutomation, requireFollow: false });
+    await processor(createMockPostbackJob());
+    expect(
+      mockSendDirectMessage.mock.calls.length +
+        mockSendDirectMessageWithLinkButton.mock.calls.length
+    ).toBe(1);
+    process.env.COMMENT_DMS_PAUSED = "off";
   });
 });

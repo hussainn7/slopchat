@@ -591,6 +591,22 @@ export function isAfterCommentDmCutoff(firstSeen: Date): boolean {
   return firstSeen.getTime() >= cutoff;
 }
 
+/**
+ * The owner stopped the old comment queue (2026-12-21): comment DMs are not
+ * sent from here at all right now. Rows are left as they are (PENDING stays
+ * PENDING) so the queue can be picked up again later. Set COMMENT_DMS_PAUSED
+ * to "off" to send comment DMs again. Button taps and DM replies are not
+ * affected.
+ */
+const DEFAULT_COMMENT_DMS_PAUSED = "on";
+
+export function commentDmsPaused(): boolean {
+  const raw = (process.env.COMMENT_DMS_PAUSED ?? DEFAULT_COMMENT_DMS_PAUSED)
+    .trim()
+    .toLowerCase();
+  return !["off", "false", "0", "no"].includes(raw);
+}
+
 async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
   console.log(`[DM Worker] Starting to process comment: ${job.data.commentText} for reel ${job.data.mediaId}`);
   const {
@@ -698,6 +714,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       });
       continue;
     }
+
+    // Comment DMs are paused by the owner: leave the row untouched so it can
+    // be sent later, and send nothing now.
+    if (needsDm && commentDmsPaused()) continue;
 
     if (
       alreadyDmd &&
@@ -1416,19 +1436,28 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     if (automation.followUpEnabled && automation.followUpMessage?.trim()) {
       const delayMs =
         Math.max(0, automation.followUpDelayMinutes ?? 0) * 60_000;
-      await getDMQueue().add(
-        FOLLOWUP_JOB_NAME,
-        {
-          instagramAccountId: automation.instagramAccount.instagramId,
-          userId,
-          automationId: automation.id,
-          commenterName,
-        },
-        {
-          delay: delayMs,
-          jobId: `followup_${automation.id}_${userId}`,
-        }
-      );
+      // The link is already delivered: a queue outage here only loses the
+      // optional thank-you, so it must not mark this tap FAILED.
+      try {
+        await getDMQueue().add(
+          FOLLOWUP_JOB_NAME,
+          {
+            instagramAccountId: automation.instagramAccount.instagramId,
+            userId,
+            automationId: automation.id,
+            commenterName,
+          },
+          {
+            delay: delayMs,
+            jobId: `followup_${automation.id}_${userId}`,
+          }
+        );
+      } catch (error) {
+        console.log(
+          "[DM Worker] Could not schedule follow-up:",
+          formatError(error)
+        );
+      }
     }
     await prisma.dmLog.upsert({
       where: {
@@ -1840,6 +1869,24 @@ async function runWhenAccountReady(
     }
     await deferJob(job, withJitter(error.retryAfterMs ?? DM_RETRY_MS));
   }
+}
+
+/**
+ * Handle a button tap right away, without the queue. The webhook uses this
+ * when Redis is down, so a tap still gets its reply. A RateLimitError is
+ * thrown to the caller (there is no queue to retry it later).
+ */
+export async function handlePostbackDirect(
+  data: ProcessPostbackJob
+): Promise<void> {
+  const now = Date.now();
+  const job = {
+    id: `direct_${data.userId}_${now}`,
+    name: POSTBACK_JOB_NAME,
+    data: { ...data, firstSeenAt: data.firstSeenAt ?? now },
+    timestamp: now,
+  } as unknown as Job<ProcessPostbackJob>;
+  await processPostback(job);
 }
 
 async function processJob(job: Job<DmQueueJob>): Promise<void> {
